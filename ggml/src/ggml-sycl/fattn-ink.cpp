@@ -111,6 +111,14 @@ static void ink_attn_kernel(const ink_params p, const sycl::nd_item<3> & it, flo
     for (int64_t kbase = k0 + sgid * INK_SG; kbase < k1; kbase += INK_NSG * INK_SG) {
         const int64_t key   = kbase + lane;
         const bool    valid = key < k1;
+        // a batch of 16 keys that the mask hides entirely (the unused slots of the sliding-window cache, the
+        // future of a causal batch) costs no K/V reads
+        if (mrow) {
+            const bool vis = valid && (float) mrow[key] != -INFINITY;
+            if (!sycl::any_of_group(sg, vis)) {
+                continue;
+            }
+        }
         const char *  krow  = kb + sycl::min(key, k1 - 1) * p.nbk1;
 
         float s[G];
@@ -370,8 +378,9 @@ void ggml_sycl_fattn_ink(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const int64_t n_qt     = p.n_q * p.n_stream;
     const int64_t base_wgs = n_qt * p.Hkv;
     int64_t       chunks   = 1;
+    static const int64_t min_chunk = getenv("GGML_SYCL_FA_INK_CHUNK") ? atoll(getenv("GGML_SYCL_FA_INK_CHUNK")) : 128;
     if (base_wgs < 256) {
-        chunks = std::min<int64_t>((256 + base_wgs - 1) / base_wgs, (p.n_kv + 1023) / 1024);
+        chunks = std::min<int64_t>((256 + base_wgs - 1) / base_wgs, (p.n_kv + min_chunk - 1) / min_chunk);
         chunks = std::max<int64_t>(chunks, 1);
     }
     p.chunk    = (p.n_kv + chunks - 1) / chunks;
