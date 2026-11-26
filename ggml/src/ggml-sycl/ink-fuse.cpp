@@ -3,7 +3,7 @@
 // that the intermediates are not used outside the chain; on any mismatch it returns -1 and the graph runs unfused.
 //
 // GGML_SYCL_INK_FUSE (bit mask, default all): 1 SITU, 2 expert scale, 4 expert sum, 8 router, 16 loop control,
-// 32 depth mix
+// 32 depth mix, 64 short conv, 128 clip, 256 loop control input
 
 #include "ink-fuse.hpp"
 #include "common.hpp"
@@ -89,7 +89,7 @@ struct ink_out {
 };
 
 static int ink_mask() {
-    static const int m = getenv("GGML_SYCL_INK_FUSE") ? atoi(getenv("GGML_SYCL_INK_FUSE")) : 0xff;
+    static const int m = getenv("GGML_SYCL_INK_FUSE") ? atoi(getenv("GGML_SYCL_INK_FUSE")) : 0xffff;
     return m;
 }
 
@@ -609,6 +609,207 @@ static int ink_fuse_mix(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i)
     return ix[nn - 1];
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------
+// 7. short convolution with the residual (inkling2 graph::convolve without input-dependent taps):
+//    SSM_CONV(x, w) ADD(cur, conv) SCALE -> (cur + conv(x)) * s
+static int ink_fuse_conv(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i) {
+    int ix[3];
+    if (ink_collect(g, i, 3, ix) != 3) {
+        return -1;
+    }
+    ggml_tensor * cv = g->nodes[ix[0]];
+    ggml_tensor * ad = g->nodes[ix[1]];
+    ggml_tensor * sc = g->nodes[ix[2]];
+    if (cv->op != GGML_OP_SSM_CONV || ad->op != GGML_OP_ADD || sc->op != GGML_OP_SCALE || sc->src[0] != ad ||
+        !(ad->src[1] == cv || (ad->src[1] && ad->src[1]->view_src == cv)) || ink_bias_of(sc) != 0.0f) {
+        return -1;
+    }
+    const ggml_tensor * x   = cv->src[0];
+    const ggml_tensor * w   = cv->src[1];
+    const ggml_tensor * cur = ad->src[0];
+    const int64_t       nc  = w->ne[0];
+    const int64_t       C   = w->ne[1];
+    const int64_t       T   = cv->ne[1];  // tokens per sequence
+    const int64_t       S   = cv->ne[2];
+    if (x->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || cur->type != GGML_TYPE_F32 || nc > 8 ||
+        !ggml_is_contiguous(w) || !ggml_is_contiguous(cur) || !ggml_is_contiguous(sc) || x->nb[0] != 4 ||
+        x->ne[0] != nc - 1 + T || x->ne[1] != C || ggml_nelements(cur) != C * T * S || ggml_nelements(sc) != C * T * S) {
+        return -1;
+    }
+    if (!ink_uses_inside(g, ix[0], ix, 3) || !ink_uses_inside(g, ix[1], ix, 3)) {
+        return -1;
+    }
+    ink_out       o(ctx, sc, { x, cur });
+    const float * xp = (const float *) x->data;
+    const float * wp = (const float *) w->data;
+    const float * cp = (const float *) cur->data;
+    float *       op = (float *) o.ptr;
+    const int64_t xs1 = x->nb[1] / 4, xs2 = x->nb[2] / 4;
+    const float   s   = ink_scale_of(sc);
+    const int     ncv = (int) nc;
+    ctx.stream()->parallel_for(sycl::range<1>(C * T * S), [=](sycl::id<1> id) {
+        const int64_t c  = id[0] % C;
+        const int64_t r  = id[0] / C;
+        const int64_t t  = r % T;
+        const int64_t sq = r / T;
+        const float * xr = xp + c * xs1 + sq * xs2 + t;
+        float         a  = 0.0f;
+        for (int k = 0; k < ncv; ++k) {
+            a += xr[k] * wp[c * ncv + k];
+        }
+        op[id[0]] = (cp[id[0]] + a) * s;
+    });
+    o.finish(ctx);
+    return ix[2];
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 8. clip (inkling2 graph::clip) + optional log-position scale:
+//    [MUL(x, w)] L2_NORM(., thr) SCALE(thr) [MUL(., tau)] -> thr * xw / max(|xw|, thr) [* tau[token]]
+static int ink_fuse_clip(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i) {
+    int ix[4];
+    const int nf = ink_collect(g, i, 4, ix);
+    int       k  = 0;
+    ggml_tensor * mw = nullptr;
+    if (nf < 2) {
+        return -1;
+    }
+    if (g->nodes[ix[0]]->op == GGML_OP_MUL) {
+        mw = g->nodes[ix[k++]];
+    }
+    if (k + 2 > nf) {
+        return -1;
+    }
+    ggml_tensor * l2 = g->nodes[ix[k]];
+    ggml_tensor * sc = g->nodes[ix[k + 1]];
+    if (l2->op != GGML_OP_L2_NORM || sc->op != GGML_OP_SCALE || sc->src[0] != l2 || ink_bias_of(sc) != 0.0f) {
+        return -1;
+    }
+    if (mw && l2->src[0] != mw) {
+        return -1;
+    }
+    int           nn  = k + 2;
+    ggml_tensor * mt  = nullptr;
+    if (nn < nf && g->nodes[ix[nn]]->op == GGML_OP_MUL && g->nodes[ix[nn]]->src[0] == sc) {
+        mt = g->nodes[ix[nn++]];
+    }
+    const ggml_tensor * x   = mw ? mw->src[0] : l2->src[0];
+    const ggml_tensor * w   = mw ? mw->src[1] : nullptr;
+    const ggml_tensor * tau = mt ? mt->src[1] : nullptr;
+    ggml_tensor *       out = mt ? mt : sc;
+    const int64_t       D   = x->ne[0];
+    const int64_t       rows = ggml_nrows(x);
+    const int64_t       H    = x->ne[1];
+    if (x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_contiguous(out) || D > 256 ||
+        ggml_nelements(out) != ggml_nelements(x) || (w && (w->type != GGML_TYPE_F32 || !ggml_is_contiguous(w) ||
+        w->ne[0] != D || (w->ne[1] != H && w->ne[1] != 1) || ggml_nelements(w) > D * H)) ||
+        (tau && (tau->type != GGML_TYPE_F32 || tau->ne[0] != 1 || tau->ne[1] != 1 || tau->ne[2] != x->ne[2] ||
+                 !ggml_is_contiguous(tau)))) {
+        return -1;
+    }
+    for (int j = 0; j + 1 < nn; ++j) {
+        if (!ink_uses_inside(g, ix[j], ix, nn)) {
+            return -1;
+        }
+    }
+    float eps;
+    memcpy(&eps, l2->op_params, sizeof(float));
+    const float   thr  = ink_scale_of(sc);
+    ink_out       o(ctx, out, { x, w, tau });
+    const float * xp   = (const float *) x->data;
+    const float * wp   = w ? (const float *) w->data : nullptr;
+    const int64_t wh   = w ? w->ne[1] : 0;
+    const float * tp   = tau ? (const float *) tau->data : nullptr;
+    float *       op   = (float *) o.ptr;
+    const int     Di   = (int) D;
+    ctx.stream()->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(rows * 16), sycl::range<1>(16)),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const int64_t r    = it.get_group(0);
+            const int     lane = it.get_local_id(0);
+            const int64_t h    = r % H;
+            const int64_t t    = r / H;
+            float         v[16];
+            float         ss = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int d = j * 16 + lane;
+                float     a = 0.0f;
+                if (d < Di) {
+                    a = xp[r * Di + d];
+                    if (wp) {
+                        a *= wp[(wh == 1 ? 0 : h) * Di + d];
+                    }
+                }
+                v[j] = a;
+                ss += a * a;
+            }
+            ss = sycl::reduce_over_group(it.get_sub_group(), ss, sycl::plus<float>());
+            float f = thr / sycl::max(sycl::sqrt(ss), eps);
+            if (tp) {
+                f *= tp[t];
+            }
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int d = j * 16 + lane;
+                if (d < Di) {
+                    op[r * Di + d] = v[j] * f;
+                }
+            }
+        });
+    o.finish(ctx);
+    return ix[nn - 1];
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 9. loop control input: CONCAT(cur[n,1,T], msg[n,1,T], dim 1) RMS_NORM -> [norm(cur); norm(msg)]
+static int ink_fuse_ctrl_in(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i) {
+    int ix[2];
+    if (ink_collect(g, i, 2, ix) != 2) {
+        return -1;
+    }
+    ggml_tensor * cc = g->nodes[ix[0]];
+    ggml_tensor * rn = g->nodes[ix[1]];
+    if (cc->op != GGML_OP_CONCAT || rn->op != GGML_OP_RMS_NORM || rn->src[0] != cc || ggml_get_op_params_i32(cc, 0) != 1) {
+        return -1;
+    }
+    const ggml_tensor * a = cc->src[0];
+    const ggml_tensor * b = cc->src[1];
+    const int64_t       n = a->ne[0];
+    const int64_t       T = a->ne[2];
+    if (a->ne[1] != 1 || b->ne[1] != 1 || b->ne[0] != n || b->ne[2] != T || a->type != GGML_TYPE_F32 ||
+        b->type != GGML_TYPE_F32 || a->nb[0] != 4 || b->nb[0] != 4 || !ggml_is_contiguous(rn) || n > 4096 ||
+        !ink_uses_inside(g, ix[0], ix, 2)) {
+        return -1;
+    }
+    float eps;
+    memcpy(&eps, rn->op_params, sizeof(float));
+    ink_out       o(ctx, rn, { a, b });
+    const float * ap = (const float *) a->data;
+    const float * bp = (const float *) b->data;
+    const int64_t as = a->nb[2] / 4, bs = b->nb[2] / 4;
+    float *       op = (float *) o.ptr;
+    ctx.stream()->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(T * 2 * 256), sycl::range<1>(256)),
+        [=](sycl::nd_item<1> it) {
+            const int64_t r   = it.get_group(0);
+            const int64_t t   = r / 2;
+            const float * src = (r % 2 == 0) ? ap + t * as : bp + t * bs;
+            float         ss  = 0.0f;
+            for (int64_t d = it.get_local_id(0); d < n; d += 256) {
+                ss += src[d] * src[d];
+            }
+            ss            = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
+            const float f = sycl::rsqrt(ss / n + eps);
+            for (int64_t d = it.get_local_id(0); d < n; d += 256) {
+                op[r * n + d] = src[d] * f;
+            }
+        });
+    o.finish(ctx);
+    return ix[1];
+}
+
 int ggml_sycl_ink_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
                        bool (*compute)(ggml_backend_sycl_context &, ggml_tensor *)) {
     const int           m    = ink_mask();
@@ -625,6 +826,21 @@ int ggml_sycl_ink_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
                 r = ink_fuse_mix(ctx, g, i);
             }
             break;
+        case GGML_OP_SSM_CONV:
+            if (m & 64) {
+                r = ink_fuse_conv(ctx, g, i);
+            }
+            break;
+        case GGML_OP_L2_NORM:
+            if (m & 128) {
+                r = ink_fuse_clip(ctx, g, i);
+            }
+            break;
+        case GGML_OP_CONCAT:
+            if (m & 256) {
+                r = ink_fuse_ctrl_in(ctx, g, i);
+            }
+            break;
         case GGML_OP_REPEAT:
             if (m & 2) {
                 r = ink_fuse_expert_scale(ctx, g, i);
@@ -633,6 +849,9 @@ int ggml_sycl_ink_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
         case GGML_OP_MUL:
             if (m & 4) {
                 r = ink_fuse_expert_sum(ctx, g, i);
+            }
+            if (r < 0 && (m & 128)) {
+                r = ink_fuse_clip(ctx, g, i);
             }
             break;
         case GGML_OP_UNARY:

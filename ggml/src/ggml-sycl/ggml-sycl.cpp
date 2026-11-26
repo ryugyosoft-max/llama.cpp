@@ -5191,6 +5191,9 @@ static bool can_use_mul_mat_q(const ggml_tensor * src0, const ggml_tensor * src1
 }
 
 static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+    if (dst->op == GGML_OP_MUL_MAT && ggml_sycl_f32_gemv(ctx, src0, src1, dst)) {  // [a770]
+        return;
+    }
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);
 
     // Handle HADAMARAD hint given from further up the pipeline and pass it to the correct
@@ -6825,6 +6828,14 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
         if (tl_on) {
             g_tl.stamp(*sycl_ctx->stream(), sycl_timeline::label(node));
+        }
+        {  // [a770] GGML_SYCL_SKIP_OPS=MUL_MAT q8_0,CONCAT,...: do not run nodes with these timeline labels in
+           // decode-sized graphs (timing ablation only, the output is garbage)
+            static const std::string skip = getenv("GGML_SYCL_SKIP_OPS") ? std::string(",") + getenv("GGML_SYCL_SKIP_OPS") + "," : "";
+            if (!skip.empty() && sycl_timeline::decode_sized(cgraph) &&
+                skip.find("," + sycl_timeline::label(node) + ",") != std::string::npos) {
+                continue;
+            }
         }
 
         // Run the window and cache updates at the convolution.
