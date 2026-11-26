@@ -66,6 +66,7 @@
 #include "ggml-sycl/add-id.hpp"
 #include "ggml-sycl/fattn-ink.hpp"
 #include "ggml-sycl/ink-fuse.hpp"
+#include "ggml-sycl/ink-vm.hpp"
 #include "ggml-sycl/nvfp4-mmvq.hpp"
 #include "ggml-sycl/backend.hpp"
 #include "ggml-sycl/common.hpp"
@@ -6873,6 +6874,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     if (tl_on && !g_tl.dev) {
         g_tl.dev = sycl::malloc_device<uint64_t>(sycl_timeline::MAXS, *sycl_ctx->stream());
     }
+    ggml_sycl_vm_prepare(*sycl_ctx, cgraph);  // [a770] decode megakernel stretches
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
         if (ggml_sycl_is_view_or_noop(node)) {
@@ -6881,8 +6883,31 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
+        if (ggml_sycl_vm_node(*sycl_ctx, cgraph, i) >= 0) {
+            continue;
+        }
         if (tl_on) {
             g_tl.stamp(*sycl_ctx->stream(), sycl_timeline::label(node));
+        }
+        {  // [a770] GGML_SYCL_OP_INVENTORY=1: every compute node of decode graphs, with types, shapes and params
+            static const bool inv = getenv("GGML_SYCL_OP_INVENTORY") != nullptr;
+            if (inv && sycl_timeline::decode_sized(cgraph)) {
+                std::string l = std::string("@@INV ") + ggml_op_desc(node) + " " + ggml_type_name(node->type);
+                char b[256];
+                snprintf(b, sizeof(b), " [%lld,%lld,%lld,%lld] c%d p%d,%d,%d,%d", (long long) node->ne[0], (long long) node->ne[1],
+                         (long long) node->ne[2], (long long) node->ne[3], (int) ggml_is_contiguous(node), node->op_params[0],
+                         node->op_params[1], node->op_params[2], node->op_params[3]);
+                l += b;
+                for (int s = 0; s < GGML_MAX_SRC && node->src[s]; ++s) {
+                    const ggml_tensor * t = node->src[s];
+                    snprintf(b, sizeof(b), " | %s[%lld,%lld,%lld,%lld]nb[%zu,%zu,%zu,%zu]%s", ggml_type_name(t->type), (long long) t->ne[0],
+                             (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3], t->nb[0], t->nb[1], t->nb[2], t->nb[3],
+                             t->op == GGML_OP_NONE && !t->view_src ? "W" : "");
+                    l += b;
+                }
+                fprintf(stdout, "%s %s\n", l.c_str(), node->name);
+                fflush(stdout);
+            }
         }
         {  // [a770] GGML_SYCL_OP_MARKERS=1: op labels on stdout, to attribute SYCL_UR_TRACE launches
             static const bool mk = getenv("GGML_SYCL_OP_MARKERS") != nullptr;

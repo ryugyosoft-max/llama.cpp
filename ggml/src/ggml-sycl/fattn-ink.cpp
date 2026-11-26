@@ -339,7 +339,7 @@ bool ggml_sycl_fattn_ink_supported(const ggml_tensor * dst) {
 }
 
 void ggml_sycl_fattn_ink(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
-    if (ggml_sycl_fattn_ink_xmx(ctx, dst)) {
+    if (ggml_sycl_fattn_ink_xmx(ctx, dst) || ggml_sycl_fattn_ink_dec(ctx, dst)) {
         return;
     }
     const ggml_tensor * Q     = dst->src[0];
