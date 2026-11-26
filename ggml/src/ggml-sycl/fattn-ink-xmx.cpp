@@ -44,7 +44,32 @@ constexpr int D  = 128;
 constexpr int WT = 8;                 // threads (query blocks of 8) per work-group, same query head
 constexpr int TILE_B = 16 * D * 2;    // bytes of a 16-key K or V tile (f16)
 
-struct inkx_kernel {
+// one K or V row of D values as f16 dwords: f16 as stored, or q8_0 (4 blocks of [d f16][32 x int8]) dequantized
+template <bool Q8> ESIMD_INLINE esimd::simd<uint32_t, 64> inkx_row(const char * r) {
+    using namespace esimd;
+    if constexpr (!Q8) {
+        return block_load<uint32_t, 64>((const uint32_t *) r);
+    } else {
+        // 136 bytes, 4-byte aligned: 34 dwords
+        simd<uint32_t, 32> w0 = gather<uint32_t, 32>((const uint32_t *) r, simd<uint32_t, 32>(0, 4));
+        simd<uint32_t, 2>  w1 = gather<uint32_t, 2>((const uint32_t *) r, simd<uint32_t, 2>(128, 4));
+        simd<uint32_t, 34> w;
+        w.template select<32, 1>(0) = w0;
+        w.template select<2, 1>(32) = w1;
+        auto               b = w.template bit_cast_view<int8_t>();
+        auto               h = w.template bit_cast_view<sycl::half>();
+        simd<sycl::half, D> out;
+#pragma unroll
+        for (int blk = 0; blk < 4; ++blk) {
+            const float      d = (float) (sycl::half) h[17 * blk];
+            simd<float, 32>  v = b.template select<32, 1>(34 * blk + 2);
+            out.template select<32, 1>(32 * blk) = v * d;
+        }
+        return out.template bit_cast_view<uint32_t>();
+    }
+}
+
+template <bool Q8> struct inkx_kernel {
     inkx_params p;
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
@@ -109,12 +134,12 @@ struct inkx_kernel {
                 simd<uint32_t, 64> kr0 = 0, kr1 = 0, vr0 = 0, vr1 = 0;
                 if (p.dbg & 8) {
                 } else if (key0 < kl0) {
-                    kr0 = block_load<uint32_t, 64>((const uint32_t *) (kb + (kt + key0) * p.nbk1));
-                    vr0 = block_load<uint32_t, 64>((const uint32_t *) (vb + (kt + key0) * p.nbv1));
+                    kr0 = inkx_row<Q8>(kb + (kt + key0) * p.nbk1);
+                    vr0 = inkx_row<Q8>(vb + (kt + key0) * p.nbv1);
                 }
                 if (key0 + 1 < kl0) {
-                    kr1 = block_load<uint32_t, 64>((const uint32_t *) (kb + (kt + key0 + 1) * p.nbk1));
-                    vr1 = block_load<uint32_t, 64>((const uint32_t *) (vb + (kt + key0 + 1) * p.nbv1));
+                    kr1 = inkx_row<Q8>(kb + (kt + key0 + 1) * p.nbk1);
+                    vr1 = inkx_row<Q8>(vb + (kt + key0 + 1) * p.nbv1);
                 }
                 const uint32_t ko0 = (key0 / 8) * 256 + (key0 % 8) * 32;
 #pragma unroll
@@ -389,7 +414,7 @@ bool ggml_sycl_fattn_ink_xmx(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
     const ggml_tensor * sinks = dst->src[4];
     const ggml_tensor * table = dst->src[6];
     const ggml_tensor * idx   = dst->src[7];
-    if (!mode || Q->ne[1] < 16 || K->type != GGML_TYPE_F16 || V->type != GGML_TYPE_F16 || !mask || Q->ne[0] != D ||
+    if (!mode || Q->ne[1] < 16 || K->type != V->type || (K->type != GGML_TYPE_F16 && K->type != GGML_TYPE_Q8_0) || !mask || Q->ne[0] != D ||
         K->nb[1] % 4 != 0 || V->nb[1] % 4 != 0 || K->nb[2] % 4 != 0 || V->nb[2] % 4 != 0 ||
         ((uintptr_t) K->data % 4) != 0 || ((uintptr_t) V->data % 4) != 0 || Q->nb[1] % 16 != 0 || Q->nb[2] % 16 != 0 ||
         ((uintptr_t) Q->data % 16) != 0 || dst->nb[1] % 16 != 0 || ((uintptr_t) dst->data % 16) != 0 ||
@@ -428,7 +453,12 @@ bool ggml_sycl_fattn_ink_xmx(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
     if (p.n_chunks > 1) {
         p.part = part.alloc((size_t) p.n_chunks * p.n_stream * p.n_q * p.H * (2 + D));
     }
-    ctx.stream()->parallel_for(sycl::nd_range<1>(sycl::range<1>(n_wg * p.n_chunks * WT), sycl::range<1>(WT)), inkx_kernel{ p });
+    const sycl::nd_range<1> nr(sycl::range<1>(n_wg * p.n_chunks * WT), sycl::range<1>(WT));
+    if (K->type == GGML_TYPE_Q8_0) {
+        ctx.stream()->parallel_for(nr, inkx_kernel<true>{ p });
+    } else {
+        ctx.stream()->parallel_for(nr, inkx_kernel<false>{ p });
+    }
     if (p.n_chunks > 1) {
         inkx_merge(ctx.stream(), p);
     }
