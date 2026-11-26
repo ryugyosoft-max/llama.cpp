@@ -1,0 +1,148 @@
+// [a770] NVFP4 expert mat-vec (MUL_MAT_ID with a few tokens, e.g. decode) for Alchemist.
+//
+// The block is 4 UE4M3 sub-block scales + 32 bytes of E2M1 nibbles (low nibbles: elements 0..7 of a 16-element
+// sub-block, high nibbles: 8..15). No look-up tables: an E2M1 code s|e1e0m placed at fp16 bit 9 (sign at bit 15)
+// is the fp16 value e2m1 * 2^-14, and a UE4M3 code placed at fp16 bit 7 is the fp16 value e4m3 * 2^-8, so a weight
+// is fp16(code << 9) * fp16(scale << 7) * 2^22 with shifts and masks only (UE4M3 0x7F reads as 0, as in ggml).
+//
+// One sub-group of 16 lanes computes R rows of one expert; lane l takes the 16-element sub-blocks l, l + 16, ...
+// so a sub-group load of the nibbles covers 4 consecutive blocks.
+
+#include "nvfp4-mmvq.hpp"
+#include "common.hpp"
+
+namespace {
+
+constexpr int NV_SG = 16;
+constexpr int NV_R  = 4;  // rows per sub-group
+constexpr int NV_W  = 4;  // sub-groups per work-group
+
+// two E2M1 codes (bits 0..3 and 16..19 of t) -> two fp16 values * 2^-14, as floats
+static inline sycl::float2 nv_pair(uint32_t t) {
+    const uint32_t       hb = ((t & 0x00070007u) << 9) | ((t & 0x00080008u) << 12);
+    const sycl::half2    h  = sycl::bit_cast<sycl::half2>(hb);
+    return sycl::float2((float) h[0], (float) h[1]);
+}
+
+static inline float nv_scale(uint8_t x) {
+    const uint16_t hb = (uint16_t) ((uint16_t) x << 7);
+    const float    f  = (float) sycl::bit_cast<sycl::half>(hb);
+    return x == 0x7F ? 0.0f : f;  // * 2^8 is folded into the final factor
+}
+
+struct nv_params {
+    const char *    w;        // expert 0
+    const char *    x;
+    const char *    ids;
+    char *          dst;
+    int64_t         K, N;
+    int64_t         w_e;      // bytes per expert
+    int64_t         w_r;      // bytes per row
+    int64_t         x_e, x_t; // src1 stride per slot (0 when broadcast) and per token
+    int64_t         d_e, d_t; // dst stride per slot and per token
+    int64_t         ids_e, ids_t;
+    int             n_slots;  // ids per token
+};
+
+static void nv_kernel(const nv_params p, const sycl::nd_item<2> & it) {
+    const sycl::sub_group sg   = it.get_sub_group();
+    const int             lane = it.get_local_id(1) % NV_SG;
+    const int             sgi  = it.get_local_id(1) / NV_SG;
+    const int64_t         slot = it.get_group(0);
+    const int64_t         t    = slot / p.n_slots;
+    const int64_t         e    = slot % p.n_slots;
+    const int64_t         row0 = ((int64_t) it.get_group(1) * NV_W + sgi) * NV_R;
+    if (row0 >= p.N) {
+        return;
+    }
+    const int32_t ex = *(const int32_t *) (p.ids + t * p.ids_t + e * p.ids_e);
+    float *       y  = (float *) (p.dst + t * p.d_t + e * p.d_e);
+    if (ex < 0) {
+        if (lane < NV_R && row0 + lane < p.N) {
+            y[row0 + lane] = 0.0f;
+        }
+        return;
+    }
+    const float * x  = (const float *) (p.x + t * p.x_t + e * p.x_e);
+    const char *  wb = p.w + ex * p.w_e + row0 * p.w_r;
+
+    float acc[NV_R] = {};
+    const int nsb = (int) (p.K / 16);
+    for (int sb = lane; sb < nsb; sb += NV_SG) {
+        const int64_t blk = sb >> 2;
+        const int     sub = sb & 3;
+        const sycl::float4 x0 = *(const sycl::float4 *) (x + sb * 16 + 0);
+        const sycl::float4 x1 = *(const sycl::float4 *) (x + sb * 16 + 4);
+        const sycl::float4 x2 = *(const sycl::float4 *) (x + sb * 16 + 8);
+        const sycl::float4 x3 = *(const sycl::float4 *) (x + sb * 16 + 12);
+#pragma unroll
+        for (int r = 0; r < NV_R; ++r) {
+            const char *   bp = wb + r * p.w_r + blk * 36;
+            const float    d  = nv_scale((uint8_t) bp[sub]);
+            const uint32_t q0 = *(const uint32_t *) (bp + 4 + sub * 8);      // bytes 0..3
+            const uint32_t q1 = *(const uint32_t *) (bp + 4 + sub * 8 + 4);  // bytes 4..7
+            // element j < 8: low nibble of byte j; element 8 + j: high nibble of byte j
+            const uint32_t l0 = q0 & 0x0F0F0F0Fu, h0 = (q0 >> 4) & 0x0F0F0F0Fu;
+            const uint32_t l1 = q1 & 0x0F0F0F0Fu, h1 = (q1 >> 4) & 0x0F0F0F0Fu;
+            // spread bytes b0..b3 into (b0, b1) and (b2, b3) pairs at bits 0 and 16
+            auto lo2 = [](uint32_t v) { return (v & 0xFFu) | ((v & 0xFF00u) << 8); };
+            auto hi2 = [](uint32_t v) { return ((v >> 16) & 0xFFu) | ((v >> 8) & 0xFF0000u); };
+            const sycl::float2 a0 = nv_pair(lo2(l0)), a1 = nv_pair(hi2(l0));
+            const sycl::float2 a2 = nv_pair(lo2(l1)), a3 = nv_pair(hi2(l1));
+            const sycl::float2 b0 = nv_pair(lo2(h0)), b1 = nv_pair(hi2(h0));
+            const sycl::float2 b2 = nv_pair(lo2(h1)), b3 = nv_pair(hi2(h1));
+            float s = a0[0] * x0[0] + a0[1] * x0[1] + a1[0] * x0[2] + a1[1] * x0[3] +
+                      a2[0] * x1[0] + a2[1] * x1[1] + a3[0] * x1[2] + a3[1] * x1[3] +
+                      b0[0] * x2[0] + b0[1] * x2[1] + b1[0] * x2[2] + b1[1] * x2[3] +
+                      b2[0] * x3[0] + b2[1] * x3[1] + b3[0] * x3[2] + b3[1] * x3[3];
+            acc[r] += d * s;
+        }
+    }
+    constexpr float F = 4194304.0f;  // 2^22
+#pragma unroll
+    for (int r = 0; r < NV_R; ++r) {
+        const float v = sycl::reduce_over_group(sg, acc[r], sycl::plus<float>());
+        if (lane == r && row0 + r < p.N) {
+            y[row0 + r] = v * F;
+        }
+    }
+}
+
+}  // namespace
+
+bool ggml_sycl_nvfp4_mmvq_id(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    static const bool off = getenv("GGML_SYCL_NVFP4_MMVQ") && atoi(getenv("GGML_SYCL_NVFP4_MMVQ")) == 0;
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+    if (off || src0->type != GGML_TYPE_NVFP4 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        ids->type != GGML_TYPE_I32 || ids->ne[1] > 8 || src0->ne[0] % 64 != 0 || src0->ne[1] % NV_R != 0 ||
+        src1->nb[0] != sizeof(float) || src1->ne[0] != src0->ne[0] || src0->nb[1] % 4 != 0 ||
+        (src1->ne[1] != 1 && src1->ne[1] != ids->ne[0]) || src1->ne[2] != ids->ne[1] || dst->ne[0] != src0->ne[1] ||
+        (src1->nb[1] % 16) != 0 || (src1->nb[2] % 16) != 0 || ((uintptr_t) src1->data % 16) != 0) {
+        return false;
+    }
+    nv_params p{};
+    p.w       = (const char *) src0->data;
+    p.x       = (const char *) src1->data;
+    p.ids     = (const char *) ids->data;
+    p.dst     = (char *) dst->data;
+    p.K       = src0->ne[0];
+    p.N       = src0->ne[1];
+    p.w_e     = src0->nb[2];
+    p.w_r     = src0->nb[1];
+    p.x_e     = src1->ne[1] == 1 ? 0 : src1->nb[1];
+    p.x_t     = src1->nb[2];
+    p.d_e     = dst->nb[1];
+    p.d_t     = dst->nb[2];
+    p.ids_e   = ids->nb[0];
+    p.ids_t   = ids->nb[1];
+    p.n_slots = (int) ids->ne[0];
+
+    const int64_t n_slots = ids->ne[0] * ids->ne[1];
+    const int64_t n_wg    = (p.N + NV_W * NV_R - 1) / (NV_W * NV_R);
+    ctx.stream()->parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(n_slots, n_wg * NV_W * NV_SG), sycl::range<2>(1, NV_W * NV_SG)),
+        [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(NV_SG)]] { nv_kernel(p, it); });
+    return true;
+}

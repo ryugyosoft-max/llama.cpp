@@ -65,6 +65,7 @@
 #include "ggml-sycl/add-id.hpp"
 #include "ggml-sycl/fattn-ink.hpp"
 #include "ggml-sycl/ink-fuse.hpp"
+#include "ggml-sycl/nvfp4-mmvq.hpp"
 #include "ggml-sycl/backend.hpp"
 #include "ggml-sycl/common.hpp"
 #include "ggml-sycl/element_wise.hpp"
@@ -5793,6 +5794,10 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
 
     const int64_t n_as = ne02;
     const int64_t n_ids = ids->ne[0];
+
+    if (ggml_sycl_nvfp4_mmvq_id(ctx, dst)) {  // [a770] NVFP4 experts, a few tokens
+        return;
+    }
 
     if (ne12 == 1) {
         if (ggml_sycl_mul_mat_id_mmvq_fused(ctx, src0, src1, ids, dst)) {
