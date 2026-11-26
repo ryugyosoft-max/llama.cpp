@@ -3,7 +3,7 @@
 // that the intermediates are not used outside the chain; on any mismatch it returns -1 and the graph runs unfused.
 //
 // GGML_SYCL_INK_FUSE (bit mask, default all): 1 SITU, 2 expert scale, 4 expert sum, 8 router, 16 loop control,
-// 32 depth mix, 64 short conv, 128 clip, 256 loop control input
+// 32 depth mix, 64 short conv, 128 clip, 256 loop control input, 512 whole loop control
 
 #include "ink-fuse.hpp"
 #include "common.hpp"
@@ -810,6 +810,125 @@ static int ink_fuse_ctrl_in(ggml_backend_sycl_context & ctx, ggml_cgraph * g, in
     return ix[1];
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------
+// 10. whole loop control (inkling2 graph::control) in two kernels:
+//     CONCAT(cur, msg) RMS_NORM MUL_MAT(down) MUL_MAT(forget) TANH MUL(., cur) SUB(cur, .) MUL_MAT(gain) TANH MUL(., msg) ADD
+//     k1: g[r] = down[r] . [rms_norm(cur); rms_norm(msg)]  (one work-group per rank row)
+//     k2: out[d] = cur[d] - tanh(forget[d] . g) cur[d] + tanh(gain[d] . g) msg[d]  (one work-item per dim)
+static int ink_fuse_control_all(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i) {
+    int ix[11];
+    if (ink_collect(g, i, 11, ix) != 11) {
+        return -1;
+    }
+    ggml_tensor * n[11];
+    for (int k = 0; k < 11; ++k) {
+        n[k] = g->nodes[ix[k]];
+    }
+    const ggml_op want[11] = { GGML_OP_CONCAT, GGML_OP_RMS_NORM, GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL,
+                               GGML_OP_SUB, GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD };
+    for (int k = 0; k < 11; ++k) {
+        if (n[k]->op != want[k]) {
+            return -1;
+        }
+    }
+    if (!ink_is_unary(n[4], GGML_UNARY_OP_TANH) || !ink_is_unary(n[8], GGML_UNARY_OP_TANH)) {
+        return -1;
+    }
+    ggml_tensor * cc = n[0], * rn = n[1], * md = n[2], * mf = n[3], * mg = n[7];
+    const ggml_tensor * cur = cc->src[0];
+    const ggml_tensor * msg = cc->src[1];
+    auto is_of = [](const ggml_tensor * t, const ggml_tensor * of) { return t == of || (t && t->view_src == of); };
+    if (rn->src[0] != cc || !is_of(md->src[1], rn) || mf->src[1] != md || mg->src[1] != md || n[4]->src[0] != mf ||
+        n[5]->src[0] != n[4] || n[6]->src[1] != n[5] || n[8]->src[0] != mg || n[9]->src[0] != n[8] ||
+        n[10]->src[0] != n[6] || n[10]->src[1] != n[9] || ggml_get_op_params_i32(cc, 0) != 1) {
+        return -1;
+    }
+    // the cur and msg operands of the element-wise tail are cur / msg themselves (maybe reshaped)
+    if (!(n[5]->src[1]->data == cur->data && n[6]->src[0]->data == cur->data && n[9]->src[1]->data == msg->data)) {
+        return -1;
+    }
+    const ggml_tensor * Wd = md->src[0], * Wf = mf->src[0], * Wg = mg->src[0];
+    const int64_t       E  = cur->ne[0];        // n_embd
+    const int64_t       R  = Wd->ne[1];         // rank
+    const int64_t       T  = cur->ne[2];
+    if (cur->ne[1] != 1 || msg->ne[1] != 1 || msg->ne[0] != E || msg->ne[2] != T || T > 8 || R > 256 ||
+        Wd->type != GGML_TYPE_F32 || Wf->type != GGML_TYPE_F32 || Wg->type != GGML_TYPE_F32 || Wd->ne[0] != 2 * E ||
+        Wf->ne[0] != R || Wf->ne[1] != E || Wg->ne[0] != R || Wg->ne[1] != E || !ggml_is_contiguous(Wd) ||
+        !ggml_is_contiguous(Wf) || !ggml_is_contiguous(Wg) || cur->type != GGML_TYPE_F32 || msg->type != GGML_TYPE_F32 ||
+        cur->nb[0] != 4 || msg->nb[0] != 4 || !ggml_is_contiguous(n[10]) || ggml_nelements(n[10]) != E * T) {
+        return -1;
+    }
+    for (int k = 0; k < 10; ++k) {
+        if (!ink_uses_inside(g, ix[k], ix, 11)) {
+            return -1;
+        }
+    }
+    float eps;
+    memcpy(&eps, rn->op_params, sizeof(float));
+    ggml_sycl_pool_alloc<float> gbuf(ctx.pool(), (size_t) R * T);
+    float *       gp  = gbuf.get();
+    const float * cp  = (const float *) cur->data;
+    const float * mp  = (const float *) msg->data;
+    const int64_t cs  = cur->nb[2] / 4, ms = msg->nb[2] / 4;
+    const float * wd  = (const float *) Wd->data;
+    const float * wf  = (const float *) Wf->data;
+    const float * wg  = (const float *) Wg->data;
+    float *       op  = (float *) n[10]->data;
+    const int     Ri  = (int) R;
+    constexpr int WG  = 256;
+    // k1: one work-group per (rank row, token)
+    ctx.stream()->parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(T, R * WG), sycl::range<2>(1, WG)), [=](sycl::nd_item<2> it) {
+            const int64_t t   = it.get_group(0);
+            const int64_t r   = it.get_group(1);
+            const int     tid = it.get_local_id(1);
+            const float * c   = cp + t * cs;
+            const float * m   = mp + t * ms;
+            const float * w   = wd + r * 2 * E;
+            float         sc = 0.0f, sm = 0.0f, dc = 0.0f, dm = 0.0f;
+            for (int64_t d = tid; d < E; d += WG) {
+                const float a = c[d], b = m[d];
+                sc += a * a;
+                sm += b * b;
+                dc += a * w[d];
+                dm += b * w[E + d];
+            }
+            sc = sycl::reduce_over_group(it.get_group(), sc, sycl::plus<float>());
+            sm = sycl::reduce_over_group(it.get_group(), sm, sycl::plus<float>());
+            dc = sycl::reduce_over_group(it.get_group(), dc, sycl::plus<float>());
+            dm = sycl::reduce_over_group(it.get_group(), dm, sycl::plus<float>());
+            if (tid == 0) {
+                gp[t * Ri + r] = dc * sycl::rsqrt(sc / E + eps) + dm * sycl::rsqrt(sm / E + eps);
+            }
+        });
+    // k2: one sub-group of 16 per (dim, token), the rank split over the lanes
+    ctx.stream()->parallel_for(
+        sycl::nd_range<2>(sycl::range<2>(T, E * 16), sycl::range<2>(1, 64)),
+        [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+            const int64_t t    = it.get_group(0);
+            const int64_t d    = it.get_global_id(1) / 16;
+            const int     lane = it.get_local_id(1) % 16;
+            const float * gr   = gp + t * Ri;
+            const float * f    = wf + d * Ri;
+            const float * gn   = wg + d * Ri;
+            float         fs = 0.0f, gs = 0.0f;
+            for (int k = lane; k < Ri; k += 16) {
+                const float gv = gr[k];
+                fs += f[k] * gv;
+                gs += gn[k] * gv;
+            }
+            const sycl::sub_group sg = it.get_sub_group();
+            fs = sycl::reduce_over_group(sg, fs, sycl::plus<float>());
+            gs = sycl::reduce_over_group(sg, gs, sycl::plus<float>());
+            if (lane == 0) {
+                const float c = cp[t * cs + d];
+                op[t * E + d] = c - sycl::tanh(fs) * c + sycl::tanh(gs) * mp[t * ms + d];
+            }
+        });
+    return ix[10];
+}
+
 int ggml_sycl_ink_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
                        bool (*compute)(ggml_backend_sycl_context &, ggml_tensor *)) {
     const int           m    = ink_mask();
@@ -837,7 +956,10 @@ int ggml_sycl_ink_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
             }
             break;
         case GGML_OP_CONCAT:
-            if (m & 256) {
+            if (m & 512) {
+                r = ink_fuse_control_all(ctx, g, i);
+            }
+            if (r < 0 && (m & 256)) {
                 r = ink_fuse_ctrl_in(ctx, g, i);
             }
             break;

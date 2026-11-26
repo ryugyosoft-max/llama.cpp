@@ -885,6 +885,18 @@ static bool ggml_sycl_buffer_init_staging(ggml_backend_sycl_buffer_context * ctx
     return ctx->staging.data != nullptr;
 }
 
+// [a770] with UR_L0_USE_DRIVER_INORDER_LISTS=1 a USM copy on the in-order queue can start before the kernels
+// enqueued ahead of it have finished (decode then read stale activations across the CPU/GPU splits): a
+// barrier first keeps the copy behind them. GGML_SYCL_COPY_BARRIER=0 turns it off.
+static void ggml_sycl_order_copy(const queue_ptr & stream) {
+    static const bool on = getenv("GGML_SYCL_COPY_BARRIER") ? atoi(getenv("GGML_SYCL_COPY_BARRIER")) != 0
+                                                             : (getenv("UR_L0_USE_DRIVER_INORDER_LISTS") &&
+                                                                atoi(getenv("UR_L0_USE_DRIVER_INORDER_LISTS")) != 0);
+    if (on) {
+        stream->ext_oneapi_submit_barrier();
+    }
+}
+
 static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
                                                 ggml_tensor *tensor,
                                                 const void *data, size_t offset,
@@ -911,7 +923,9 @@ static void ggml_backend_sycl_buffer_set_tensor(ggml_backend_buffer_t buffer,
             }
             void * stage = (char *) ctx->staging.data + slot * ctx->staging_slot_size;
             memcpy(stage, src, chunk);
+            ggml_sycl_order_copy(stream);
             ctx->staging.events[slot] = stream->memcpy(dst, stage, chunk);
+            ggml_sycl_order_copy(stream);
             ctx->staging.submitted[slot] = true;
             src       += chunk;
             dst       += chunk;
@@ -6590,8 +6604,10 @@ static void ggml_backend_sycl_set_tensor_async(ggml_backend_t backend,
 
     GGML_ASSERT(buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) && "unsupported buffer type");
     const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
+    ggml_sycl_order_copy(stream);
     SYCL_CHECK(CHECK_TRY_ERROR(
         (stream)->memcpy((char *)tensor->data + offset, data, size)));
+    ggml_sycl_order_copy(stream);
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -6611,8 +6627,10 @@ static void ggml_backend_sycl_get_tensor_async(ggml_backend_t backend,
 
     GGML_ASSERT(buf->buft == ggml_backend_sycl_buffer_type(sycl_ctx->device) && "unsupported buffer type");
     const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
+    ggml_sycl_order_copy(stream);
     SYCL_CHECK(CHECK_TRY_ERROR((stream)->memcpy(
         data, (const char *)tensor->data + offset, size)));
+    ggml_sycl_order_copy(stream);
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -6637,8 +6655,10 @@ static bool ggml_backend_sycl_cpy_tensor_async(ggml_backend_t backend,
         was inserted. You need to rewrite this code.
         */
         const queue_ptr stream = sycl_ctx->stream(sycl_ctx->device, 0);
+        ggml_sycl_order_copy(stream);
         SYCL_CHECK(CHECK_TRY_ERROR((stream)->memcpy(
             dst->data, src->data, ggml_nbytes(dst))));
+        ggml_sycl_order_copy(stream);
         return true;
     }
 
@@ -7338,6 +7358,18 @@ static ggml_status ggml_backend_sycl_graph_compute_inner(ggml_backend_t backend,
             }
         }
 
+        {   // [a770] GGML_SYCL_GRAPH_STATS=1: replays vs re-recordings, every 64 graph computes
+            static const bool st = getenv("GGML_SYCL_GRAPH_STATS") != nullptr;
+            static long n_calls = 0, n_replay = 0, n_record = 0, n_direct = 0;
+            if (st) {
+                n_calls++;
+                if (replay_graph) { n_replay++; if (sycl_graph_update_required) n_record++; } else { n_direct++; }
+                if (n_calls % 64 == 0) {
+                    fprintf(stderr, "sycl-graph: %ld computes: %ld replays (%ld re-recorded), %ld direct (warmup)\n",
+                            n_calls, n_replay, n_record, n_direct);
+                }
+            }
+        }
         if (replay_graph) {
             if (sycl_graph_update_required) {
                 const bool graph_update_support = ggml_sycl_info().devices[sycl_ctx->device].graph_update_support;
