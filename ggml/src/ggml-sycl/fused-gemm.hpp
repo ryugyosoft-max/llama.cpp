@@ -53,6 +53,9 @@ constexpr bool ggml_sycl_fused_dequant_gemm_type_ok(ggml_type src0_type, int64_t
     if (src0_type == GGML_TYPE_IQ4_NL || src0_type == GGML_TYPE_Q8_0) {
         return K % 32 == 0;
     }
+    if (src0_type == GGML_TYPE_NVFP4) {  // [a770] 64 values per block, two 32-wide steps
+        return K % 64 == 0;
+    }
     const bool superblock =
            src0_type == GGML_TYPE_Q2_K ||
            src0_type == GGML_TYPE_Q3_K ||
@@ -82,7 +85,9 @@ constexpr bool ggml_sycl_fused_dequant_gemm_shape_ok(ggml_type src0_type, int64_
 constexpr bool ggml_sycl_grouped_dequant_gemm_shape_ok(ggml_type src0_type, int64_t M, int64_t K,
                                                        int64_t total_rows, int64_t n_active, bool unbounded = false) {
     return ggml_sycl_fused_dequant_gemm_shape_ok(src0_type, M, 1, K, M) && total_rows > 0 &&
-           total_rows <= INT32_MAX && (unbounded || total_rows <= n_active * GGML_SYCL_FG_MAX_N);
+           total_rows <= INT32_MAX &&
+           // [a770] nvfp4 has no per-expert library GEMM to fall back to
+           (unbounded || src0_type == GGML_TYPE_NVFP4 || total_rows <= n_active * GGML_SYCL_FG_MAX_N);
 }
 
 // Runtime type gate, kept out of the constexpr predicates above so those stay pure.
@@ -103,6 +108,7 @@ inline bool ggml_sycl_xmx_gather_type_enabled(ggml_type src0_type) {
         case GGML_TYPE_Q4_K:    return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_Q4_K    ) != 0;
         case GGML_TYPE_Q5_K:    return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_Q5_K    ) != 0;
         case GGML_TYPE_Q6_K:    return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_Q6_K    ) != 0;
+        case GGML_TYPE_NVFP4:   return (g_ggml_sycl_xmx_gather_types & GGML_SYCL_XMX_GATHER_NVFP4   ) != 0;
         default:          return false;
     }
 }

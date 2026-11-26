@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <map>
+#include <chrono>
 #include <array>
 #include <assert.h>
 #include <atomic>
@@ -5847,6 +5848,12 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         }
     }
 
+    if (getenv("GGML_SYCL_MMID_DEBUG")) {  // [a770]
+        fprintf(stderr, "mmid host path: %s ne=[%lld,%lld,%lld] src1=[%lld,%lld,%lld] ids=[%lld,%lld] sched_eligible=%d gather=%d\n",
+                ggml_type_name(src0->type), (long long) ne00, (long long) ne01, (long long) ne02, (long long) ne10,
+                (long long) ne11, (long long) ne12, (long long) ids->ne[0], (long long) ids->ne[1],
+                (int) ggml_sycl_mul_mat_id_device_sched_eligible(dst), (int) ggml_sycl_xmx_gather_type_enabled(src0->type));
+    }
     std::vector<char> ids_host(ggml_nbytes(ids));
     const char * ids_dev = (const char *) ids->data;
 
@@ -6812,6 +6819,20 @@ struct sycl_timeline {
 };
 static sycl_timeline g_tl;
 
+static std::map<std::string, std::pair<double, long>> g_hop_acc;
+static void ggml_sycl_hop_report(const ggml_cgraph * cgraph) {
+    if (!getenv("GGML_SYCL_HOST_OPS") || cgraph->n_nodes < 2000) {
+        return;
+    }
+    std::vector<std::pair<double, std::string>> v;
+    for (auto & kv : g_hop_acc) v.push_back({ kv.second.first, kv.first });
+    std::sort(v.rbegin(), v.rend());
+    for (size_t k = 0; k < v.size() && k < 12; ++k) {
+        fprintf(stderr, "host-ops: %-30s %9.3f ms (%ld)\n", v[k].second.c_str(), v[k].first, g_hop_acc[v[k].second].second);
+    }
+    g_hop_acc.clear();
+}
+
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     ggml_sycl_conv_window_match conv_window;
     const bool tl_on = g_tl.on && sycl_timeline::decode_sized(cgraph);
@@ -6829,6 +6850,26 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if (tl_on) {
             g_tl.stamp(*sycl_ctx->stream(), sycl_timeline::label(node));
         }
+        // [a770] GGML_SYCL_HOST_OPS=1: host time spent per op label (enqueue cost), printed after big graphs
+        static const bool hops = getenv("GGML_SYCL_HOST_OPS") && atoi(getenv("GGML_SYCL_HOST_OPS"));
+        auto & hop_acc = g_hop_acc;
+        std::chrono::steady_clock::time_point hop_t0;
+        std::string hop_label;
+        if (hops) {
+            hop_t0    = std::chrono::steady_clock::now();
+            hop_label = sycl_timeline::label(node);
+        }
+        struct hop_guard {
+            bool on; std::string * lab; std::chrono::steady_clock::time_point * t0;
+            std::map<std::string, std::pair<double, long>> * acc;
+            ~hop_guard() {
+                if (on) {
+                    auto & a = (*acc)[*lab];
+                    a.first += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - *t0).count();
+                    a.second++;
+                }
+            }
+        } hop_g{ hops, &hop_label, &hop_t0, &hop_acc };
         {  // [a770] GGML_SYCL_SKIP_OPS=MUL_MAT q8_0,CONCAT,...: do not run nodes with these timeline labels in
            // decode-sized graphs (timing ablation only, the output is garbage)
             static const std::string skip = getenv("GGML_SYCL_SKIP_OPS") ? std::string(",") + getenv("GGML_SYCL_SKIP_OPS") + "," : "";
@@ -6975,6 +7016,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         g_tl.stamp(*sycl_ctx->stream(), "END");
         g_tl.collect(*sycl_ctx->stream());
     }
+    ggml_sycl_hop_report(cgraph);
 }
 
 #ifdef GGML_SYCL_GRAPH
@@ -7209,7 +7251,28 @@ static bool check_graph_compatibility(ggml_backend_sycl_context * ctx, ggml_cgra
 }
 #endif
 
+static ggml_status ggml_backend_sycl_graph_compute_inner(ggml_backend_t backend, ggml_cgraph * cgraph);
+
+// [a770] GGML_SYCL_HOST_TIMING=1: per graph, the host time to enqueue it and the time until the device is done
 static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
+    static const bool ht = getenv("GGML_SYCL_HOST_TIMING") && atoi(getenv("GGML_SYCL_HOST_TIMING"));
+    if (!ht) {
+        return ggml_backend_sycl_graph_compute_inner(backend, cgraph);
+    }
+    auto *     sycl_ctx = static_cast<ggml_backend_sycl_context *>(backend->context);
+    using clk           = std::chrono::steady_clock;
+    const auto t0       = clk::now();
+    const auto r        = ggml_backend_sycl_graph_compute_inner(backend, cgraph);
+    const auto t1       = clk::now();
+    sycl_ctx->stream()->wait();
+    const auto t2 = clk::now();
+    fprintf(stderr, "host-timing: graph %5d nodes: enqueue %8.3f ms, device done after %8.3f ms\n", cgraph->n_nodes,
+            std::chrono::duration<double, std::milli>(t1 - t0).count(),
+            std::chrono::duration<double, std::milli>(t2 - t1).count());
+    return r;
+}
+
+static ggml_status ggml_backend_sycl_graph_compute_inner(ggml_backend_t backend, ggml_cgraph * cgraph) {
     auto * sycl_ctx = static_cast<ggml_backend_sycl_context *>(backend->context);
 
     // set the device on every call: a graph replay does not go through

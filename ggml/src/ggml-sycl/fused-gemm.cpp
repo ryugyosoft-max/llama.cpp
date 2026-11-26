@@ -356,6 +356,27 @@ static __dpct_inline__ void fg_stage_a(const block_iq4_nl * __restrict__ xrow, c
     }
 }
 
+// [a770] nvfp4: k step kb is sub-blocks 2*(kb % 2) and 2*(kb % 2) + 1 of block kb / 2 (64 values,
+// 4 UE4M3 sub-block scales). In a sub-block the low nibbles are elements 0..7, the high ones 8..15.
+// UE4M3 x as fp16 bits x << 7 is the value * 2^-8 (0x7F reads as 0, as in ggml); kvalues_fp4 are the
+// E2M1 values doubled, so a value is half(x << 7) * 128 * kvalues_fp4[q].
+template <typename E>
+static __dpct_inline__ void fg_stage_a(const block_nvfp4 * __restrict__ xrow, const int kb, typename E::pair * a) {
+    const block_nvfp4 * blk = xrow + kb / 2;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int     sub = 2 * (kb % 2) + h;
+        const uint8_t x   = blk->d[sub];
+        const float   d   = x == 0x7F ? 0.0f : (float) sycl::bit_cast<sycl::half>((uint16_t) ((uint16_t) x << 7)) * 128.0f;
+        const uint8_t * q = blk->qs + sub * 8;
+#pragma unroll
+        for (int j = 0; j < 8; j += 2) {
+            a[8 * h + j / 2]     = E::make(d * kvalues_fp4[q[j] & 0xf], d * kvalues_fp4[q[j + 1] & 0xf]);
+            a[8 * h + 4 + j / 2] = E::make(d * kvalues_fp4[q[j] >> 4],  d * kvalues_fp4[q[j + 1] >> 4]);
+        }
+    }
+}
+
 // iq3_s: k step kb is sub-block kb % 8 of superblock kb / 8. The superblock is 110 bytes, so read
 // only the fields of that sub-block instead of copying the block. Same decode as
 // dequantize_block_iq3_s: grid entries are taken as dwords and the sign bit is a plain shift.
@@ -390,6 +411,7 @@ static __dpct_inline__ void fg_stage_a(const block_iq3_s * __restrict__ xrow, co
 // values per stored block, so a row of K values is K/qk blocks
 template <typename block_q_t> struct fg_block_traits;
 template <> struct fg_block_traits<block_iq4_nl> { static constexpr int qk = QK4_NL; };
+template <> struct fg_block_traits<block_nvfp4>  { static constexpr int qk = QK_NVFP4; };
 template <> struct fg_block_traits<block_iq3_s>  { static constexpr int qk = QK_K; };
 template <> struct fg_block_traits<block_iq3_xxs> { static constexpr int qk = QK_K; };
 template <> struct fg_block_traits<block_iq4_xs>  { static constexpr int qk = QK_K; };
@@ -1086,6 +1108,7 @@ template <typename T, typename F> static bool fg_visit_layout(bool reordered, F 
 template <typename F> static bool fg_visit_type(ggml_type type, bool reordered, F && f) {
     switch (type) {
         case GGML_TYPE_IQ4_NL:  return fg_visit_layout<block_iq4_nl>(reordered, f);
+        case GGML_TYPE_NVFP4:   return fg_visit_layout<block_nvfp4>(reordered, f);
         case GGML_TYPE_IQ3_S:   return fg_visit_layout<block_iq3_s>(reordered, f);
         case GGML_TYPE_IQ4_XS:  return fg_visit_layout<block_iq4_xs>(reordered, f);
         case GGML_TYPE_IQ3_XXS: return fg_visit_layout<block_iq3_xxs>(reordered, f);

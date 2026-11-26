@@ -365,6 +365,79 @@ template <int MR> struct grouped_gemm_esimd_a<block_iq4_nl, MR> {
     }
 };
 
+
+// [a770] [d 4][qs 32] per 64 values, two k steps a block. Step j is sub-blocks 2j (k half 0) and
+// 2j + 1 (k half 1); in a sub-block the low nibbles of its 8 bytes are k 0..7 and the high ones
+// k 8..15. The E2M1 codes are looked up in SLM as int16 pairs (kvalues_fp4, the values doubled) by
+// byte, like the iq4 codebook, and put in k order; each half is scaled by its UE4M3 scale in f32:
+// x as fp16 bits x << 7 is the value * 2^-8, so ggml's ue4m3_to_fp32 (value / 2) is half(x << 7) * 128.
+template <int MR> struct grouped_gemm_esimd_a<block_nvfp4, MR> {
+    static constexpr bool supported = true;
+    static constexpr int  qk        = QK_NVFP4;
+    static constexpr bool whole     = false;
+    static constexpr int  slm_bytes = 256 * sizeof(uint32_t);
+
+    static ESIMD_INLINE void init_slm() {
+        using namespace grouped_gemm_esimd;
+        simd<uint32_t, 16> lo;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            lo[i] = (uint16_t) (int16_t) kvalues_fp4[i];
+        }
+#pragma unroll
+        for (int hi = 0; hi < 16; ++hi) {
+            slm_block_store<uint32_t, 16>(hi * 64, lo | ((uint32_t) (uint16_t) (int16_t) kvalues_fp4[hi] << 16));
+        }
+    }
+    struct raw {
+        grouped_gemm_esimd::simd<uint32_t, MR * 4> q;
+        grouped_gemm_esimd::simd<float, MR>        d0;
+        grouped_gemm_esimd::simd<float, MR>        d1;
+    };
+
+    static constexpr grouped_gemm_esimd::field QS = { 4, QK_NVFP4 / 2, 4 }, D = { 0, 4, 0 };
+    static bool ok(const int K, const bool aos) { return K % qk == 0 && aos; }
+    struct sb_t {};
+    template <typename Sl> static ESIMD_INLINE void load_sb(sb_t &, const Sl &, const int) {}
+    static ESIMD_INLINE grouped_gemm_esimd::simd<float, MR> ue4m3(grouped_gemm_esimd::simd<uint32_t, MR> x) {
+        using namespace grouped_gemm_esimd;
+        simd<uint16_t, MR>   hb = (x & 0x7Fu) << 7;
+        simd<sycl::half, MR> h  = hb.template bit_cast_view<sycl::half>();
+        simd<float, MR>      f  = h;
+        f *= 128.0f;
+        f.merge(0.0f, x == 0x7Fu);
+        return f;
+    }
+    template <typename Sl> static ESIMD_INLINE void load(raw & r, sb_t &, const Sl & s, const int kb, const int j) {
+        using namespace grouped_gemm_esimd;
+        r.q                     = s.template rows<4>(QS, kb / 2, 16 * j);
+        simd<uint32_t, MR> dd   = s.u16(D, kb / 2, 2 * j);
+        r.d0                    = ue4m3(dd & 0xFFu);
+        r.d1                    = ue4m3((dd >> 8) & 0xFFu);
+    }
+    template <int g> static ESIMD_INLINE grouped_gemm_esimd::a_halves decode(raw & r) {
+        using namespace grouped_gemm_esimd;
+        // [L | H][row][16 bytes]: L = low nibbles of bytes 0..15, H = high nibbles
+        simd<int16_t, GROUPED_GEMM_RC * GROUPED_GEMM_QK> c =
+            iq4_codes<int16_t>(r.q.template select<GROUPED_GEMM_RC * 4, 1>(g * GROUPED_GEMM_RC * 4));
+        auto cm = c.template bit_cast_view<int16_t, 2 * GROUPED_GEMM_RC, 16>();
+        simd<float, GROUPED_GEMM_RC * 16> h0, h1;
+        auto m0 = h0.template bit_cast_view<float, GROUPED_GEMM_RC, 16>();
+        auto m1 = h1.template bit_cast_view<float, GROUPED_GEMM_RC, 16>();
+        // half 0 (sub-block 2j): L bytes 0..7 then H bytes 0..7; half 1: L bytes 8..15 then H bytes 8..15
+        m0.template select<GROUPED_GEMM_RC, 1, 8, 1>(0, 0) = cm.template select<GROUPED_GEMM_RC, 1, 8, 1>(0, 0);
+        m0.template select<GROUPED_GEMM_RC, 1, 8, 1>(0, 8) = cm.template select<GROUPED_GEMM_RC, 1, 8, 1>(GROUPED_GEMM_RC, 0);
+        m1.template select<GROUPED_GEMM_RC, 1, 8, 1>(0, 0) = cm.template select<GROUPED_GEMM_RC, 1, 8, 1>(0, 8);
+        m1.template select<GROUPED_GEMM_RC, 1, 8, 1>(0, 8) = cm.template select<GROUPED_GEMM_RC, 1, 8, 1>(GROUPED_GEMM_RC, 8);
+        a_halves v;
+        v.template select<GROUPED_GEMM_RC * 16, 1>(0) =
+            scale_half(h0, r.d0.template select<GROUPED_GEMM_RC, 1>(g * GROUPED_GEMM_RC));
+        v.template select<GROUPED_GEMM_RC * 16, 1>(GROUPED_GEMM_RC * 16) =
+            scale_half(h1, r.d1.template select<GROUPED_GEMM_RC, 1>(g * GROUPED_GEMM_RC));
+        return v;
+    }
+};
+
 // [qs 128][d 2][scales_h 2][scales_l 4] per 256 values; k step ib8 of a superblock is sub-block ib8
 template <int MR> struct grouped_gemm_esimd_a<block_iq4_xs, MR> {
     static constexpr bool supported = true;
@@ -1158,3 +1231,4 @@ GROUPED_GEMM_ESIMD_INSTANCE(block_q2_K)
 GROUPED_GEMM_ESIMD_INSTANCE(block_q6_K)
 GROUPED_GEMM_ESIMD_INSTANCE(block_q5_K)
 GROUPED_GEMM_ESIMD_INSTANCE(block_q4_K)
+GROUPED_GEMM_ESIMD_INSTANCE(block_nvfp4)
