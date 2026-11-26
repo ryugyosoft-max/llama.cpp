@@ -6799,6 +6799,10 @@ struct sycl_timeline {
             if (shapes) s += " " + std::to_string(n->src[0]->ne[0]) + "x" + std::to_string(n->src[0]->ne[1]);
             return s;
         }
+        if (shapes && n->op == GGML_OP_FLASH_ATTN_EXT) {
+            return std::string("FLASH_ATTN_EXT kv") + std::to_string(n->src[1]->ne[1]) + " q" + std::to_string(n->src[0]->ne[1]) +
+                   " " + ggml_type_name(n->src[1]->type);
+        }
         return ggml_op_desc(n);
     }
     void stamp(sycl::queue & q, const std::string & lab) {
