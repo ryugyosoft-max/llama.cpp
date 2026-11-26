@@ -18,6 +18,7 @@
 #include "fattn-tile.hpp"
 #include "fattn-vec.hpp"
 #include "fattn.hpp"
+#include "fattn-ink.hpp"
 #include "fattn-onednn.hpp"
 #include "fattn-sparse.hpp"
 #include "fattn-dpas.hpp"
@@ -287,6 +288,11 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
 
 void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     ggml_sycl_set_device(ctx.device);
+
+    if (ggml_flash_attn_ext_has_indexed_bias(dst)) {  // [a770] Inkling 2 relative-position bias
+        ggml_sycl_fattn_ink(ctx, dst);
+        return;
+    }
 
     ggml_tensor * Q = dst->src[0];
     ggml_tensor * K = dst->src[1];

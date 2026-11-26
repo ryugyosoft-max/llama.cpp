@@ -11,6 +11,7 @@
 //
 
 #include <algorithm>
+#include <map>
 #include <array>
 #include <assert.h>
 #include <atomic>
@@ -62,6 +63,8 @@
 #include "ggml-backend-impl.h"
 
 #include "ggml-sycl/add-id.hpp"
+#include "ggml-sycl/fattn-ink.hpp"
+#include "ggml-sycl/ink-fuse.hpp"
 #include "ggml-sycl/backend.hpp"
 #include "ggml-sycl/common.hpp"
 #include "ggml-sycl/element_wise.hpp"
@@ -3588,6 +3591,26 @@ inline void ggml_sycl_op_scale(ggml_backend_sycl_context & ctx, ggml_tensor * ds
     // the kernel indexes in 32-bit
     GGML_ASSERT(ggml_nelements(dst->src[0]) <= INT32_MAX);
 
+    const ggml_tensor * src0 = dst->src[0];
+    if (!ggml_is_contiguous(src0)) {
+        // [a770] strided src (e.g. the gate / up halves of a fused gate_up mat-mul), contiguous dst
+        GGML_ASSERT(ggml_is_contiguous(dst));
+        const int64_t ne0 = src0->ne[0], ne1 = src0->ne[1], ne2 = src0->ne[2], ne3 = src0->ne[3];
+        const int64_t s1 = src0->nb[1] / 4, s2 = src0->nb[2] / 4, s3 = src0->nb[3] / 4;
+        GGML_ASSERT(src0->nb[0] == sizeof(float));
+        const int64_t n = ggml_nelements(src0);
+        main_stream->parallel_for(sycl::range<1>(n), [=](sycl::id<1> id) {
+            int64_t       i  = id[0];
+            const int64_t i0 = i % ne0; i /= ne0;
+            const int64_t i1 = i % ne1; i /= ne1;
+            const int64_t i2 = i % ne2;
+            const int64_t i3 = i / ne2;
+            GGML_UNUSED(ne3);
+            dst_dd[id[0]] = scale * src0_dd[i0 + i1 * s1 + i2 * s2 + i3 * s3] + bias;
+        });
+        return;
+    }
+
     scale_f32_sycl(src0_dd, dst_dd, scale, bias, ggml_nelements(dst->src[0]), main_stream);
     /*
     DPCT1010:87: SYCL uses exceptions to report errors and does not use the
@@ -5819,6 +5842,9 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
     std::vector<char> ids_host(ggml_nbytes(ids));
     const char * ids_dev = (const char *) ids->data;
 
+    // [a770] with UR_L0_USE_DRIVER_INORDER_LISTS=1 a device-to-host copy can start before the kernels that
+    // produced the ids have finished: drain the queue first
+    SYCL_CHECK(CHECK_TRY_ERROR(stream->wait()));
     SYCL_CHECK(CHECK_TRY_ERROR(
         stream->memcpy(ids_host.data(), ids_dev, ggml_nbytes(ids))));
 
@@ -6700,8 +6726,90 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
     return skip;
 }
 
+// [a770] GGML_SYCL_TIMELINE=1 (timing only, set GGML_SYCL_DISABLE_GRAPH=1): a one-work-item kernel stamps the
+// device clock before every op group of decode-sized graphs (every mat-mul at most 8 rows); after each graph the
+// stamps are read back and the clock time between stamps is charged to the op group (plus ~1.3 us per stamp).
+// Every GGML_SYCL_TIMELINE_EVERY decode graphs (default 256) it prints the share per op label.
+struct sycl_timeline {
+    bool                     on = getenv("GGML_SYCL_TIMELINE") && atoi(getenv("GGML_SYCL_TIMELINE"));
+    uint64_t *               dev = nullptr;
+    static constexpr int     MAXS = 8192;
+    std::vector<std::string> labels;
+    long                     graphs = 0;
+    double                   total_ticks = 0;
+    std::map<std::string, std::pair<double, long>> per;
+    static bool decode_sized(const ggml_cgraph * g) {
+        static const bool all = getenv("GGML_SYCL_TIMELINE") && atoi(getenv("GGML_SYCL_TIMELINE")) == 2;
+        if (all) {
+            return g->n_nodes > 8;  // GGML_SYCL_TIMELINE=2: every graph (prompt processing too)
+        }
+        bool mm = false;
+        for (int i = 0; i < g->n_nodes; ++i) {
+            const ggml_tensor * n = g->nodes[i];
+            if (n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) {
+                if (n->src[0]->op != GGML_OP_NONE) continue;  // weight mat-muls only (src0 a leaf)
+                mm = true;
+                if (n->src[1]->ne[1] * n->src[1]->ne[2] > 8 && n->op == GGML_OP_MUL_MAT) return false;
+                if (n->op == GGML_OP_MUL_MAT_ID && n->src[2]->ne[1] > 8) return false;
+            }
+        }
+        return mm;
+    }
+    static std::string label(const ggml_tensor * n) {
+        static const bool shapes = getenv("GGML_SYCL_TIMELINE_SHAPES") != nullptr;
+        if (n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) {
+            std::string s = std::string(ggml_op_desc(n)) + " " + ggml_type_name(n->src[0]->type);
+            if (shapes) s += " " + std::to_string(n->src[0]->ne[0]) + "x" + std::to_string(n->src[0]->ne[1]);
+            return s;
+        }
+        return ggml_op_desc(n);
+    }
+    void stamp(sycl::queue & q, const std::string & lab) {
+        const int slot = (int) labels.size();
+        if (slot >= MAXS) return;
+        labels.push_back(lab);
+        uint64_t * ts = dev + slot;
+        q.single_task([=]() {
+            *ts = sycl::ext::oneapi::experimental::clock<sycl::ext::oneapi::experimental::clock_scope::sub_group>();
+        });
+    }
+    void collect(sycl::queue & q) {
+        if (labels.size() < 2) { labels.clear(); return; }
+        std::vector<uint64_t> h(labels.size());
+        q.memcpy(h.data(), dev, h.size() * sizeof(uint64_t)).wait();
+        for (size_t k = 0; k + 1 < h.size(); ++k) {  // drop graphs whose stamps are not monotonic (clock domains)
+            if (h[k + 1] < h[k] || h[k + 1] - h[k] > 4000000000ull) { labels.clear(); return; }
+        }
+        for (size_t k = 0; k + 1 < h.size(); ++k) {
+            auto & a = per[labels[k]];
+            a.first += (double) (h[k + 1] - h[k]);
+            a.second++;
+        }
+        total_ticks += (double) (h.back() - h.front());
+        labels.clear();
+        static const long every = getenv("GGML_SYCL_TIMELINE_EVERY") ? atol(getenv("GGML_SYCL_TIMELINE_EVERY")) : 256;
+        if (++graphs == every) {
+            std::vector<std::pair<double, std::string>> v;
+            for (auto & kv : per) v.push_back({ kv.second.first, kv.first });
+            std::sort(v.rbegin(), v.rend());
+            fprintf(stderr, "timeline: %ld decode graphs, %.1f Mticks per graph\n", graphs, total_ticks / graphs / 1e6);
+            for (size_t i = 0; i < v.size() && i < 32; ++i) {
+                const auto & a = per[v[i].second];
+                fprintf(stderr, "timeline:   %-34s %5.1f %%  (%.1f per graph, %.2f Mticks/graph)\n", v[i].second.c_str(),
+                        100.0 * v[i].first / total_ticks, (double) a.second / graphs, a.first / graphs / 1e6);
+            }
+            graphs = 0; total_ticks = 0; per.clear();
+        }
+    }
+};
+static sycl_timeline g_tl;
+
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     ggml_sycl_conv_window_match conv_window;
+    const bool tl_on = g_tl.on && sycl_timeline::decode_sized(cgraph);
+    if (tl_on && !g_tl.dev) {
+        g_tl.dev = sycl::malloc_device<uint64_t>(sycl_timeline::MAXS, *sycl_ctx->stream());
+    }
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
         if (ggml_sycl_is_view_or_noop(node)) {
@@ -6709,6 +6817,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
+        }
+        if (tl_on) {
+            g_tl.stamp(*sycl_ctx->stream(), sycl_timeline::label(node));
         }
 
         // Run the window and cache updates at the convolution.
@@ -6729,6 +6840,13 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             }
         }
 
+        {  // [a770] Inkling 2 fusions
+            const int last = ggml_sycl_ink_fuse(*sycl_ctx, cgraph, i, ggml_sycl_compute_forward);
+            if (last >= 0) {
+                i = last;
+                continue;
+            }
+        }
         const int nodes_to_skip = ggml_sycl_fuse(*sycl_ctx, cgraph, i);
         if (nodes_to_skip != 0) {
             i += nodes_to_skip;
@@ -6836,6 +6954,10 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             GGML_LOG_ERROR("%s: error: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
         }
         GGML_ASSERT(ok);
+    }
+    if (tl_on) {
+        g_tl.stamp(*sycl_ctx->stream(), "END");
+        g_tl.collect(*sycl_ctx->stream());
     }
 }
 
@@ -7669,7 +7791,8 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
             return ggml_is_contiguous(op->src[0]);
         case GGML_OP_SCALE:
             // the scale kernel is f32 only, and reads src0 flat
-            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]);
+            return op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
+                   (ggml_is_contiguous(op->src[0]) || (op->src[0]->nb[0] == sizeof(float) && ggml_is_contiguous(op)));
         case GGML_OP_CONT:
             return true;
         case GGML_OP_TRI:
@@ -7778,7 +7901,10 @@ static bool do_ggml_backend_sycl_device_supports_op(ggml_backend_dev_t dev, cons
             return op->src[0]->ne[0] <= SYCL_SOLVE_TRI_MAX_N && op->src[1]->ne[0] <= SYCL_SOLVE_TRI_MAX_K;
         case GGML_OP_FLASH_ATTN_EXT:
             // K/V row lists and indexed bias are not supported
-            return op->src[5] == nullptr && !ggml_flash_attn_ext_has_indexed_bias(op) && ggml_sycl_flash_attn_ext_supported(device, op);
+            if (ggml_flash_attn_ext_has_indexed_bias(op)) {
+                return ggml_sycl_fattn_ink_supported(op);  // [a770] Inkling 2 relative-position bias
+            }
+            return op->src[5] == nullptr && ggml_sycl_flash_attn_ext_supported(device, op);
         default:
             return false;
     }
