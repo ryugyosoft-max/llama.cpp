@@ -6775,6 +6775,12 @@ struct sycl_timeline {
     long                     graphs = 0;
     double                   total_ticks = 0;
     std::map<std::string, std::pair<double, long>> per;
+    static bool has_mmid(const ggml_cgraph * g) {
+        for (int i = 0; i < g->n_nodes; ++i) {
+            if (g->nodes[i]->op == GGML_OP_MUL_MAT_ID) return true;
+        }
+        return false;
+    }
     static bool decode_sized(const ggml_cgraph * g) {
         static const bool all = getenv("GGML_SYCL_TIMELINE") && atoi(getenv("GGML_SYCL_TIMELINE")) == 2;
         if (all) {
@@ -6786,7 +6792,9 @@ struct sycl_timeline {
             if (n->op == GGML_OP_MUL_MAT || n->op == GGML_OP_MUL_MAT_ID) {
                 if (n->src[0]->op != GGML_OP_NONE) continue;  // weight mat-muls only (src0 a leaf)
                 mm = true;
-                if (n->src[1]->ne[1] * n->src[1]->ne[2] > 8 && n->op == GGML_OP_MUL_MAT) return false;
+                // [a770] MUL_MAT_ID graphs (MoE): decide on the routed tokens only (Inkling multiplies small
+                // activations by leaf queries with many columns even in decode)
+                if (n->src[1]->ne[1] * n->src[1]->ne[2] > 8 && n->op == GGML_OP_MUL_MAT && !has_mmid(g)) return false;
                 if (n->op == GGML_OP_MUL_MAT_ID && n->src[2]->ne[1] > 8) return false;
             }
         }
@@ -6875,6 +6883,13 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
         if (tl_on) {
             g_tl.stamp(*sycl_ctx->stream(), sycl_timeline::label(node));
+        }
+        {  // [a770] GGML_SYCL_OP_MARKERS=1: op labels on stdout, to attribute SYCL_UR_TRACE launches
+            static const bool mk = getenv("GGML_SYCL_OP_MARKERS") != nullptr;
+            if (mk) {
+                fprintf(stdout, "@@OP %s %s\n", sycl_timeline::label(node).c_str(), node->name);
+                fflush(stdout);
+            }
         }
         // [a770] GGML_SYCL_HOST_OPS=1: host time spent per op label (enqueue cost), printed after big graphs
         static const bool hops = getenv("GGML_SYCL_HOST_OPS") && atoi(getenv("GGML_SYCL_HOST_OPS"));
@@ -7402,6 +7417,10 @@ static ggml_status ggml_backend_sycl_graph_compute_inner(ggml_backend_t backend,
                 model_sycl_graph.begin_recording(*(sycl_ctx->stream()));
                 ggml_backend_sycl_graph_compute_impl(sycl_ctx, cgraph);
                 model_sycl_graph.end_recording();
+                if (getenv("GGML_SYCL_GRAPH_STATS")) {  // [a770] commands per recorded graph
+                    fprintf(stderr, "sycl-graph: recorded %zu commands for %d ggml nodes\n",
+                            model_sycl_graph.get_nodes().size(), cgraph->n_nodes);
+                }
 
                 if (!graph->exec_graph || !graph_update_support) {
                     auto exec_graph = graph_update_support ? model_sycl_graph.finalize(sycl_ex::property::graph::updatable{}) :

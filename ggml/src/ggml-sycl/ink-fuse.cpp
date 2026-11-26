@@ -89,7 +89,7 @@ struct ink_out {
 };
 
 static int ink_mask() {
-    static const int m = getenv("GGML_SYCL_INK_FUSE") ? atoi(getenv("GGML_SYCL_INK_FUSE")) : 0xffff;
+    static const int m = getenv("GGML_SYCL_INK_FUSE") ? (int) strtol(getenv("GGML_SYCL_INK_FUSE"), nullptr, 0) : 0xffff;  // 0x.. too
     return m;
 }
 
