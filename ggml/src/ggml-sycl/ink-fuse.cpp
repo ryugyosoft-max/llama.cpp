@@ -139,10 +139,10 @@ static int ink_fuse_situ(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i
     GGML_ASSERT(gate->ne[3] == 1);
     ctx.stream()->parallel_for(sycl::range<1>(nel), [=](sycl::id<1> id) {
         const int64_t e  = id[0];
-        const int64_t i0 = e % ne0;
-        const int64_t r  = e / ne0;
-        const int64_t i1 = r % ne1;
-        const int64_t i2 = r / ne1;
+        const int64_t i0 = (int) e % (int) ne0;  // 32-bit: 64-bit division is emulated
+        const int64_t r  = (int) e / (int) ne0;
+        const int64_t i1 = (int) r % (int) ne1;
+        const int64_t i2 = (int) r / (int) ne1;
         const float   x  = gp[i0 + i1 * gs1 + i2 * gs2];
         const float   y  = up_[i0 + i1 * us1 + i2 * us2];
         const float   sg = 1.0f / (1.0f + sycl::native::exp(-x));
@@ -186,9 +186,9 @@ static int ink_fuse_expert_scale(ggml_backend_sycl_context & ctx, ggml_cgraph * 
     const int64_t   in0 = ids->nb[0], in1 = ids->nb[1];
     const int64_t   nel = ggml_nelements(mm);
     ctx.stream()->parallel_for(sycl::range<1>(nel), [=](sycl::id<1> id) {
-        const int64_t r  = id[0] / ne0;
-        const int64_t e  = r % ne1;
-        const int64_t t  = r / ne1;
+        const int64_t r  = (int) id[0] / (int) ne0;
+        const int64_t e  = (int) r % (int) ne1;
+        const int64_t t  = (int) r / (int) ne1;
         const int32_t ex = *(const int32_t *) (ip + e * in0 + t * in1);
         dp[id[0]]        = mp[id[0]] * sp[ex];
     });
@@ -247,8 +247,8 @@ static int ink_fuse_expert_sum(ggml_backend_sycl_context & ctx, ggml_cgraph * g,
     const int64_t ne0 = down->ne[0], nt = down->ne[2];
     const int     n_u = (int) nu;
     ctx.stream()->parallel_for(sycl::range<1>(ne0 * nt), [=](sycl::id<1> id) {
-        const int64_t d = id[0] % ne0;
-        const int64_t t = id[0] / ne0;
+        const int64_t d = (int) id[0] % (int) ne0;
+        const int64_t t = (int) id[0] / (int) ne0;
         float         s = 0.0f;
         for (int e = 0; e < n_u; ++e) {
             s += dp[(t * n_u + e) * ne0 + d] * wp[t * n_u + e];
@@ -649,10 +649,10 @@ static int ink_fuse_conv(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i
     const float   s   = ink_scale_of(sc);
     const int     ncv = (int) nc;
     ctx.stream()->parallel_for(sycl::range<1>(C * T * S), [=](sycl::id<1> id) {
-        const int64_t c  = id[0] % C;
-        const int64_t r  = id[0] / C;
-        const int64_t t  = r % T;
-        const int64_t sq = r / T;
+        const int64_t c  = (int) id[0] % (int) C;
+        const int64_t r  = (int) id[0] / (int) C;
+        const int64_t t  = (int) r % (int) T;
+        const int64_t sq = (int) r / (int) T;
         const float * xr = xp + c * xs1 + sq * xs2 + t;
         float         a  = 0.0f;
         for (int k = 0; k < ncv; ++k) {
@@ -728,8 +728,8 @@ static int ink_fuse_clip(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i
         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
             const int64_t r    = it.get_group(0);
             const int     lane = it.get_local_id(0);
-            const int64_t h    = r % H;
-            const int64_t t    = r / H;
+            const int64_t h    = (int) r % (int) H;
+            const int64_t t    = (int) r / (int) H;
             float         v[16];
             float         ss = 0.0f;
 #pragma unroll

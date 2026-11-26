@@ -78,7 +78,7 @@ static void ink_attn_kernel(const ink_params p, const sycl::nd_item<3> & it, flo
     const int             c    = it.get_group(0);       // chunk
     const int             g    = it.get_group(1);       // kv head
     const int64_t         qq   = it.get_group(2);       // flattened query (stream-major)
-    const int64_t         is   = qq / p.n_q;            // stream
+    const int64_t         is   = (int) qq / (int) p.n_q;  // stream (32-bit division)
     const int64_t         iq   = qq - is * p.n_q;       // query in stream
 
     const int64_t k0 = (int64_t) c * p.chunk;

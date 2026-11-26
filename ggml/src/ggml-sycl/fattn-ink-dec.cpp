@@ -80,15 +80,19 @@ template <bool Q8, int G> struct inkd_kernel {
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         using namespace esimd;
-        const int64_t tid = it.get_global_id(0);
-        const int     c   = (int) (tid % p.n_chunks);
-        const int64_t r   = tid / p.n_chunks;
-        const int     g   = (int) (r % p.Hkv);
-        const int64_t qq  = r / p.Hkv;  // flattened query
-        const int64_t is  = qq / p.n_q;
-        const int64_t iq  = qq - is * p.n_q;
-        const int64_t k0  = (int64_t) c * p.chunk;
-        const int64_t k1  = p.n_kv < k0 + p.chunk ? p.n_kv : k0 + p.chunk;
+        // 32-bit index math: 64-bit division is emulated (thousands of cycles each)
+        const int     tid = (int) it.get_global_id(0);
+        const int     nch = p.n_chunks;
+        const int     hkv = (int) p.Hkv;
+        const int     nq  = (int) p.n_q;
+        const int     c   = tid % nch;
+        const int     r   = tid / nch;
+        const int     g   = r % hkv;
+        const int     qq  = r / hkv;  // flattened query
+        const int     is  = qq / nq;
+        const int     iq  = qq - is * nq;
+        const int     k0  = c * (int) p.chunk;
+        const int     k1  = (int) p.n_kv < k0 + (int) p.chunk ? (int) p.n_kv : k0 + (int) p.chunk;
 
         simd<float, G * D> Q;
 #pragma unroll
@@ -101,12 +105,12 @@ template <bool Q8, int G> struct inkd_kernel {
 
         const char *       kb   = p.k + (int64_t) g * p.nbk2 + is * p.nbk3;
         const char *       vb   = p.v + (int64_t) g * p.nbv2 + is * p.nbv3;
-        const sycl::half * mrow = p.mask ? p.mask + iq * p.mask_nb1 + (is % p.mask_ne3) * p.mask_nb3 : nullptr;
+        const sycl::half * mrow = p.mask ? p.mask + iq * p.mask_nb1 + (p.mask_ne3 == 1 ? 0 : (is % (int) p.mask_ne3) * p.mask_nb3) : nullptr;
         const int32_t *    irow = p.idx + qq * p.idx_nb1;
         const float *      trow = p.table + (qq * p.H + (int64_t) g * G) * p.n_bins;
         const simd<int, 16> lane(0, 1);
 
-        for (int64_t kt = k0; kt < k1; kt += 16) {
+        for (int kt = k0; kt < k1; kt += 16) {
             const int     nk = (int) (k1 - kt < 16 ? k1 - kt : 16);
             simd_mask<16> in = lane < nk;
             simd<float, 16> mk = 0.0f;
@@ -228,9 +232,9 @@ void inkd_merge(dpct::queue_ptr q, const inkd_params p) {
     q->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<float, 1> w(sycl::range<1>(4 * D), cgh);
         cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(n_rows * D), sycl::range<1>(D)), [=](sycl::nd_item<1> it) {
-            const int64_t row = it.get_group(0);
+            const int     row = (int) it.get_group(0);
             const int     d   = (int) it.get_local_id(0);
-            const int     hh  = (int) (row % p.H);
+            const int     hh  = row % (int) p.H;
             const int64_t cs  = n_rows * (2 + D);
             const int     nc  = p.n_chunks;
             float mc[4], sc[4];
@@ -270,7 +274,7 @@ void inkd_merge(dpct::queue_ptr q, const inkd_params p) {
                 o0 += w[c] * pp[c * cs];
             }
             const float o = (o0 + o1) + (o2 + o3);
-            p.dst[(row / p.H * p.H + hh) * p.dst_nb1 + d] = S == 0.0f ? 0.0f : o / S;
+            p.dst[(int64_t) row * p.dst_nb1 + d] = S == 0.0f ? 0.0f : o / S;
         });
     });
 }

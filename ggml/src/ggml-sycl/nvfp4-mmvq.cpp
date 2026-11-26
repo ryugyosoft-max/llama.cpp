@@ -50,8 +50,8 @@ static void nv_kernel(const nv_params p, const sycl::nd_item<2> & it) {
     const int             lane = it.get_local_id(1) % NV_SG;
     const int             sgi  = it.get_local_id(1) / NV_SG;
     const int64_t         slot = it.get_group(0);
-    const int64_t         t    = slot / p.n_slots;
-    const int64_t         e    = slot % p.n_slots;
+    const int64_t         t    = (int) slot / p.n_slots;  // 32-bit: 64-bit division is emulated (~thousands of cycles)
+    const int64_t         e    = (int) slot % p.n_slots;
     const int64_t         row0 = ((int64_t) it.get_group(1) * NV_W + sgi) * NV_R;
     if (row0 >= p.N) {
         return;
@@ -277,10 +277,10 @@ bool ggml_sycl_f32_small_mm(ggml_backend_sycl_context & ctx, const ggml_tensor *
         const int Ki = (int) K;
         ctx.stream()->parallel_for(sycl::range<1>(nout), [=](sycl::id<1> id) {
             int64_t       o  = id[0];
-            const int64_t i  = o % M; o /= M;
-            const int64_t j  = o % N; o /= N;
-            const int64_t i2 = o % B2;
-            const int64_t i3 = o / B2;
+            const int64_t i  = (int) o % (int) M; o = (int) o / (int) M;
+            const int64_t j  = (int) o % (int) N; o = (int) o / (int) N;
+            const int64_t i2 = (int) o % (int) B2;
+            const int64_t i3 = (int) o / (int) B2;
             const float * ap = (const float *) (a + i * a1 + (i2 / r2) * a2 + (i3 / r3) * a3);
             const float * bp = (const float *) (b + j * b1 + i2 * b2 + i3 * b3);
             float         s  = 0.0f;
@@ -295,10 +295,10 @@ bool ggml_sycl_f32_small_mm(ggml_backend_sycl_context & ctx, const ggml_tensor *
             [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
                 int64_t       o  = it.get_group(0);
                 const int     ln = it.get_local_id(0);
-                const int64_t i  = o % M; o /= M;
-                const int64_t j  = o % N; o /= N;
-                const int64_t i2 = o % B2;
-                const int64_t i3 = o / B2;
+                const int64_t i  = (int) o % (int) M; o = (int) o / (int) M;
+                const int64_t j  = (int) o % (int) N; o = (int) o / (int) N;
+                const int64_t i2 = (int) o % (int) B2;
+                const int64_t i3 = (int) o / (int) B2;
                 const float * ap = (const float *) (a + i * a1 + (i2 / r2) * a2 + (i3 / r3) * a3);
                 const float * bp = (const float *) (b + j * b1 + i2 * b2 + i3 * b3);
                 float         s  = 0.0f;
@@ -581,11 +581,11 @@ struct xq_params {
 static void xq_kernel(const xq_params p, const sycl::nd_item<1> & it) {
     // one sub-group of 16 per 32-value group... one work-item per 32 values is enough here
     const int64_t g   = it.get_global_id(0);
-    const int64_t ngr = p.K / 32;
-    const int64_t row = g / ngr;  // flattened (token, slot row)
-    const int64_t c   = g % ngr;
-    const int64_t t   = row / p.rows_per_tok;
-    const int64_t r   = row % p.rows_per_tok;
+    const int     ngr = (int) (p.K / 32);
+    const int64_t row = (int) g / ngr;  // flattened (token, slot row); 32-bit division
+    const int64_t c   = (int) g % ngr;
+    const int64_t t   = (int) row / (int) p.rows_per_tok;
+    const int64_t r   = (int) row % (int) p.rows_per_tok;
     const float * x   = (const float *) (p.x + t * p.x_t + r * p.x_r) + c * 32;
     float         v[32], amax = 0.0f;
 #pragma unroll
