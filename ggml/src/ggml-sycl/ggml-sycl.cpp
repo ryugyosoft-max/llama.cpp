@@ -5814,7 +5814,8 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
     const int64_t n_as = ne02;
     const int64_t n_ids = ids->ne[0];
 
-    if (ggml_sycl_nvfp4_mmvq_id(ctx, dst)) {  // [a770] NVFP4 experts, a few tokens
+    if (ggml_sycl_nvfp4_mmvq_id(ctx, dst) || ggml_sycl_iq3xxs_mmvq_id_q8(ctx, dst) || ggml_sycl_iq3xxs_mmvq_id_slm(ctx, dst) ||
+        ggml_sycl_iq3xxs_mmvq_id(ctx, dst)) {  // [a770] a few tokens
         return;
     }
 
@@ -6891,6 +6892,14 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
                 }
             }
         } hop_g{ hops, &hop_label, &hop_t0, &hop_acc };
+        {  // [a770] GGML_SYCL_BARRIER_OPS=ALL or a list of timeline labels: a queue barrier before those nodes
+           // (debugging ordering problems with UR_L0_USE_DRIVER_INORDER_LISTS=1)
+            static const char * bo = getenv("GGML_SYCL_BARRIER_OPS");
+            static const std::string bl = bo ? std::string(",") + bo + "," : "";
+            if (bo && (bl == ",ALL," || bl.find("," + sycl_timeline::label(node) + ",") != std::string::npos)) {
+                sycl_ctx->stream()->ext_oneapi_submit_barrier();
+            }
+        }
         {  // [a770] GGML_SYCL_SKIP_OPS=MUL_MAT q8_0,CONCAT,...: do not run nodes with these timeline labels in
            // decode-sized graphs (timing ablation only, the output is garbage)
             static const std::string skip = getenv("GGML_SYCL_SKIP_OPS") ? std::string(",") + getenv("GGML_SYCL_SKIP_OPS") + "," : "";
@@ -7277,8 +7286,18 @@ static ggml_status ggml_backend_sycl_graph_compute_inner(ggml_backend_t backend,
 // [a770] GGML_SYCL_HOST_TIMING=1: per graph, the host time to enqueue it and the time until the device is done
 static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     static const bool ht = getenv("GGML_SYCL_HOST_TIMING") && atoi(getenv("GGML_SYCL_HOST_TIMING"));
+    // [a770] with UR_L0_USE_DRIVER_INORDER_LISTS=1 the host can write the next graph's inputs while this one
+    // still reads them (Inkling 2 decode turned to garbage): drain the queue at the end of every graph.
+    // GGML_SYCL_GRAPH_DRAIN=0/1 overrides.
+    static const bool drain = getenv("GGML_SYCL_GRAPH_DRAIN") ? atoi(getenv("GGML_SYCL_GRAPH_DRAIN")) != 0
+                                                              : (getenv("UR_L0_USE_DRIVER_INORDER_LISTS") &&
+                                                                 atoi(getenv("UR_L0_USE_DRIVER_INORDER_LISTS")) != 0);
     if (!ht) {
-        return ggml_backend_sycl_graph_compute_inner(backend, cgraph);
+        const ggml_status r = ggml_backend_sycl_graph_compute_inner(backend, cgraph);
+        if (drain) {
+            static_cast<ggml_backend_sycl_context *>(backend->context)->stream()->wait();
+        }
+        return r;
     }
     auto *     sycl_ctx = static_cast<ggml_backend_sycl_context *>(backend->context);
     using clk           = std::chrono::steady_clock;
