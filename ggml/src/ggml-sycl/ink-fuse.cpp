@@ -2,7 +2,7 @@
 // element-wise ops that each cost a kernel launch on DG2. Each matcher checks the exact op sequence, the edges and
 // that the intermediates are not used outside the chain; on any mismatch it returns -1 and the graph runs unfused.
 //
-// GGML_SYCL_INK_FUSE (bit mask, default all): 1 SITU, 2 expert scale, 4 expert sum, 8 router, 16 loop control,
+// GGML_SYCL_INK_FUSE (bit mask, default all but 32: the one-work-group depth mix is slower than the unfused ops in a SYCL graph): 1 SITU, 2 expert scale, 4 expert sum, 8 router, 16 loop control,
 // 32 depth mix, 64 short conv, 128 clip, 256 loop control input, 512 whole loop control
 
 #include "ink-fuse.hpp"
@@ -89,7 +89,7 @@ struct ink_out {
 };
 
 static int ink_mask() {
-    static const int m = getenv("GGML_SYCL_INK_FUSE") ? (int) strtol(getenv("GGML_SYCL_INK_FUSE"), nullptr, 0) : 0xffff;  // 0x.. too
+    static const int m = getenv("GGML_SYCL_INK_FUSE") ? (int) strtol(getenv("GGML_SYCL_INK_FUSE"), nullptr, 0) : 0xffdf;  // 0x.. too
     return m;
 }
 

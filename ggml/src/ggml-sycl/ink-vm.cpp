@@ -270,8 +270,12 @@ bool vm_encode(const ggml_tensor * n, vm_ins * ins) {
             if (s0->type != GGML_TYPE_F32 || !f32_strided(s0)) {
                 return false;
             }
+            if (s0->ne[0] > 4 * VM_WGS) {
+                return false;
+            }
             I.op = n->op == GGML_OP_RMS_NORM ? VM_RMS_NORM : n->op == GGML_OP_L2_NORM ? VM_L2_NORM : VM_SUM_ROWS;
             memcpy(&I.fp[0], n->op_params, sizeof(float));
+            I.ip[1] = s0->ne[0] <= 8 * VM_SG && ggml_nrows(s0) >= 4;  // a sub-group per row
             set(1, s0);
             break;
         case GGML_OP_SOFT_MAX: {
@@ -280,13 +284,17 @@ bool vm_encode(const ggml_tensor * n, vm_ins * ins) {
             if (s0->type != GGML_TYPE_F32 || !f32_strided(s0) || n->src[1] || n->src[2] || mb != 0.0f) {
                 return false;
             }
+            if (s0->ne[0] > 4 * VM_WGS) {
+                return false;
+            }
             I.op = VM_SOFT_MAX;
             memcpy(&I.fp[0], n->op_params, sizeof(float));
+            I.ip[1] = s0->ne[0] <= 8 * VM_SG && ggml_nrows(s0) >= 4;
             set(1, s0);
             break;
         }
         case GGML_OP_ARGSORT:
-            if (n->type != GGML_TYPE_I32 || s0->type != GGML_TYPE_F32 || !f32_strided(s0) || s0->ne[0] > VM_WGS ||
+            if (n->type != GGML_TYPE_I32 || s0->type != GGML_TYPE_F32 || !f32_strided(s0) || s0->ne[0] > 8 * VM_SG ||
                 !f32_strided(n)) {
                 return false;
             }
@@ -391,6 +399,26 @@ inline void grid_sync(const sycl::nd_item<1> & it, uint32_t * bar) {
     }
     sycl::group_barrier(it.get_group());
     sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
+}
+
+// work-group reduction: sub-groups, then the first sub-group over their partials in SLM (sl: >= VM_WGS / VM_SG)
+inline float wg_reduce(const sycl::nd_item<1> & it, float * sl, float v, bool mx) {
+    const auto sg   = it.get_sub_group();
+    const int  sgid = (int) sg.get_group_linear_id();
+    const int  lane = (int) sg.get_local_linear_id();
+    v = mx ? sycl::reduce_over_group(sg, v, sycl::maximum<float>()) : sycl::reduce_over_group(sg, v, sycl::plus<float>());
+    sycl::group_barrier(it.get_group());
+    if (lane == 0) {
+        sl[sgid] = v;
+    }
+    sycl::group_barrier(it.get_group());
+    float w = lane < VM_WGS / VM_SG ? sl[lane] : (mx ? -INFINITY : 0.0f);
+#pragma unroll
+    for (int u = VM_SG; u < VM_WGS / VM_SG; u += VM_SG) {
+        const float z = sl[lane + u];
+        w             = mx ? sycl::fmax(w, z) : w + z;
+    }
+    return mx ? sycl::reduce_over_group(sg, w, sycl::maximum<float>()) : sycl::reduce_over_group(sg, w, sycl::plus<float>());
 }
 
 constexpr int VM_CHUNK = 40;  // instructions staged in SLM at a time
@@ -561,35 +589,48 @@ struct vm_kernel {
                 }
                 break;
             case VM_SET_ROWS: {
-                const int qk     = I.ip[0] == 0 ? QK8_0 : 1;
-                const int per    = a.ne[0] / qk;
-                const int rows   = a.ne[1] * a.ne[2] * a.ne[3];
-                const int nitems = per * rows;
-                for (int e = tid; e < nitems; e += nt) {
-                    const int blk = e % per;
-                    int       r   = e / per;
-                    const int i01 = r % a.ne[1];
-                    r /= a.ne[1];
-                    const int     i02 = r % a.ne[2];
-                    const int     i03 = r / a.ne[2];
-                    const int64_t dr  = *(const int64_t *) (b.data + off4(b, i01, i02 % b.ne[1], i03 % b.ne[2], 0));
-                    char *        dp  = d.data + dr * (int64_t) d.nb[1] + (int64_t) i02 * d.nb[2] + (int64_t) i03 * d.nb[3];
-                    if (I.ip[0] == 0) {
-                        float amax = 0.0f;
-                        for (int j = 0; j < QK8_0; ++j) {
-                            amax = sycl::fmax(amax, sycl::fabs(ldf(a, blk * QK8_0 + j, i01, i02, i03)));
-                        }
-                        const float dd = amax / 127.0f;
+                // a sub-group per destination block (q8_0: 32 values, 2 per lane); f16 / f32: a work-item per value
+                const int rows = a.ne[1] * a.ne[2] * a.ne[3];
+                if (I.ip[0] == 0) {
+                    const int per = a.ne[0] / QK8_0;
+                    for (int e = sgi; e < per * rows; e += nsg) {
+                        const int blk = e % per;
+                        int       r   = e / per;
+                        const int i01 = r % a.ne[1];
+                        r /= a.ne[1];
+                        const int     i02 = r % a.ne[2];
+                        const int     i03 = r / a.ne[2];
+                        const int64_t dr  = *(const int64_t *) (b.data + off4(b, i01, i02 % b.ne[1], i03 % b.ne[2], 0));
+                        char * dp = d.data + dr * (int64_t) d.nb[1] + (int64_t) i02 * d.nb[2] + (int64_t) i03 * d.nb[3] +
+                                    (int64_t) blk * sizeof(block_q8_0);
+                        const float v0 = ldf(a, blk * QK8_0 + lane, i01, i02, i03);
+                        const float v1 = ldf(a, blk * QK8_0 + 16 + lane, i01, i02, i03);
+                        const float am = sycl::reduce_over_group(sg, sycl::fmax(sycl::fabs(v0), sycl::fabs(v1)), sycl::maximum<float>());
+                        const float dd = am / 127.0f;
                         const float id = dd != 0.0f ? 1.0f / dd : 0.0f;
-                        char *      bp = dp + (int64_t) blk * sizeof(block_q8_0);
-                        *(sycl::half *) bp = (sycl::half) dd;
-                        for (int j = 0; j < QK8_0; ++j) {
-                            ((int8_t *) (bp + 2))[j] = (int8_t) sycl::round(ldf(a, blk * QK8_0 + j, i01, i02, i03) * id);
+                        if (lane == 0) {
+                            *(sycl::half *) dp = (sycl::half) dd;
                         }
-                    } else if (I.ip[0] == 1) {
-                        ((sycl::half *) dp)[blk] = (sycl::half) ldf(a, blk, i01, i02, i03);
-                    } else {
-                        ((float *) dp)[blk] = ldf(a, blk, i01, i02, i03);
+                        ((int8_t *) (dp + 2))[lane]      = (int8_t) sycl::round(v0 * id);
+                        ((int8_t *) (dp + 2))[16 + lane] = (int8_t) sycl::round(v1 * id);
+                    }
+                } else {
+                    const int per = a.ne[0];
+                    for (int e = tid; e < per * rows; e += nt) {
+                        const int c = e % per;
+                        int       r = e / per;
+                        const int i01 = r % a.ne[1];
+                        r /= a.ne[1];
+                        const int     i02 = r % a.ne[2];
+                        const int     i03 = r / a.ne[2];
+                        const int64_t dr  = *(const int64_t *) (b.data + off4(b, i01, i02 % b.ne[1], i03 % b.ne[2], 0));
+                        char * dp = d.data + dr * (int64_t) d.nb[1] + (int64_t) i02 * d.nb[2] + (int64_t) i03 * d.nb[3];
+                        const float v = ldf(a, c, i01, i02, i03);
+                        if (I.ip[0] == 1) {
+                            ((sycl::half *) dp)[c] = (sycl::half) v;
+                        } else {
+                            ((float *) dp)[c] = v;
+                        }
                     }
                 }
                 break;
@@ -598,42 +639,105 @@ struct vm_kernel {
             case VM_L2_NORM:
             case VM_SOFT_MAX:
             case VM_SUM_ROWS: {
-                // a work-group per row
-                const int rows = a.ne[1] * a.ne[2] * a.ne[3];
-                const int n0   = a.ne[0];
-                const float f0 = I.fp[0];
+                const int   rows = a.ne[1] * a.ne[2] * a.ne[3];
+                const int   n0   = a.ne[0];
+                const float f0   = I.fp[0];
+                const int   op   = I.op;
+                if (I.ip[1]) {
+                    // a sub-group per row (short rows): up to 8 values per lane in registers
+                    for (int r = sgi; r < rows; r += nsg) {
+                        const int i1 = r % a.ne[1], i2 = (r / a.ne[1]) % a.ne[2], i3 = r / (a.ne[1] * a.ne[2]);
+                        float     x[8];
+                        float     acc = op == VM_SOFT_MAX ? -INFINITY : 0.0f;
+#pragma unroll
+                        for (int u = 0; u < 8; ++u) {
+                            const int j = lane + u * VM_SG;
+                            x[u]        = j < n0 ? ldf(a, j, i1, i2, i3) : 0.0f;
+                            if (j < n0) {
+                                acc = op == VM_SOFT_MAX ? sycl::fmax(acc, x[u] * f0) : op == VM_SUM_ROWS ? acc + x[u] : acc + x[u] * x[u];
+                            }
+                        }
+                        if (op == VM_SOFT_MAX) {
+                            const float m = sycl::reduce_over_group(sg, acc, sycl::maximum<float>());
+                            float       s = 0.0f;
+#pragma unroll
+                            for (int u = 0; u < 8; ++u) {
+                                const int j = lane + u * VM_SG;
+                                x[u]        = j < n0 ? sycl::exp(x[u] * f0 - m) : 0.0f;
+                                s += x[u];
+                            }
+                            const float is = 1.0f / sycl::reduce_over_group(sg, s, sycl::plus<float>());
+#pragma unroll
+                            for (int u = 0; u < 8; ++u) {
+                                const int j = lane + u * VM_SG;
+                                if (j < n0) {
+                                    *(float *) (d.data + off4(d, j, i1, i2, i3)) = x[u] * is;
+                                }
+                            }
+                        } else {
+                            const float s = sycl::reduce_over_group(sg, acc, sycl::plus<float>());
+                            if (op == VM_SUM_ROWS) {
+                                if (lane == 0) {
+                                    *(float *) (d.data + off4(d, 0, i1, i2, i3)) = s;
+                                }
+                            } else {
+                                const float sc = op == VM_RMS_NORM ? 1.0f / sycl::sqrt(s / n0 + f0) : 1.0f / sycl::fmax(sycl::sqrt(s), f0);
+#pragma unroll
+                                for (int u = 0; u < 8; ++u) {
+                                    const int j = lane + u * VM_SG;
+                                    if (j < n0) {
+                                        *(float *) (d.data + off4(d, j, i1, i2, i3)) = x[u] * sc;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+                // a work-group per row: the values stay in registers (n0 <= 4 * VM_WGS)
                 for (int r = wgi; r < rows; r += nwg) {
                     const int i1 = r % a.ne[1], i2 = (r / a.ne[1]) % a.ne[2], i3 = r / (a.ne[1] * a.ne[2]);
-                    if (I.op == VM_SOFT_MAX) {
-                        float m = -INFINITY;
-                        for (int j = lid; j < n0; j += VM_WGS) {
-                            m = sycl::fmax(m, ldf(a, j, i1, i2, i3) * f0);
+                    float     x[4];
+                    float     acc = op == VM_SOFT_MAX ? -INFINITY : 0.0f;
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        const int j = lid + u * VM_WGS;
+                        x[u]        = j < n0 ? ldf(a, j, i1, i2, i3) : 0.0f;
+                        if (j < n0) {
+                            acc = op == VM_SOFT_MAX ? sycl::fmax(acc, x[u] * f0) : op == VM_SUM_ROWS ? acc + x[u] : acc + x[u] * x[u];
                         }
-                        m       = sycl::reduce_over_group(it.get_group(), m, sycl::maximum<float>());
-                        float s = 0.0f;
-                        for (int j = lid; j < n0; j += VM_WGS) {
-                            s += sycl::exp(ldf(a, j, i1, i2, i3) * f0 - m);
+                    }
+                    if (op == VM_SOFT_MAX) {
+                        const float m = wg_reduce(it, sl, acc, true);
+                        float       s = 0.0f;
+#pragma unroll
+                        for (int u = 0; u < 4; ++u) {
+                            const int j = lid + u * VM_WGS;
+                            x[u]        = j < n0 ? sycl::exp(x[u] * f0 - m) : 0.0f;
+                            s += x[u];
                         }
-                        s              = sycl::reduce_over_group(it.get_group(), s, sycl::plus<float>());
-                        const float is = 1.0f / s;
-                        for (int j = lid; j < n0; j += VM_WGS) {
-                            *(float *) (d.data + off4(d, j, i1, i2, i3)) = sycl::exp(ldf(a, j, i1, i2, i3) * f0 - m) * is;
+                        const float is = 1.0f / wg_reduce(it, sl, s, false);
+#pragma unroll
+                        for (int u = 0; u < 4; ++u) {
+                            const int j = lid + u * VM_WGS;
+                            if (j < n0) {
+                                *(float *) (d.data + off4(d, j, i1, i2, i3)) = x[u] * is;
+                            }
                         }
                     } else {
-                        float s = 0.0f;
-                        for (int j = lid; j < n0; j += VM_WGS) {
-                            const float x = ldf(a, j, i1, i2, i3);
-                            s += I.op == VM_SUM_ROWS ? x : x * x;
-                        }
-                        s = sycl::reduce_over_group(it.get_group(), s, sycl::plus<float>());
-                        if (I.op == VM_SUM_ROWS) {
+                        const float s = wg_reduce(it, sl, acc, false);
+                        if (op == VM_SUM_ROWS) {
                             if (lid == 0) {
                                 *(float *) (d.data + off4(d, 0, i1, i2, i3)) = s;
                             }
                         } else {
-                            const float sc = I.op == VM_RMS_NORM ? 1.0f / sycl::sqrt(s / n0 + f0) : 1.0f / sycl::fmax(sycl::sqrt(s), f0);
-                            for (int j = lid; j < n0; j += VM_WGS) {
-                                *(float *) (d.data + off4(d, j, i1, i2, i3)) = ldf(a, j, i1, i2, i3) * sc;
+                            const float sc = op == VM_RMS_NORM ? 1.0f / sycl::sqrt(s / n0 + f0) : 1.0f / sycl::fmax(sycl::sqrt(s), f0);
+#pragma unroll
+                            for (int u = 0; u < 4; ++u) {
+                                const int j = lid + u * VM_WGS;
+                                if (j < n0) {
+                                    *(float *) (d.data + off4(d, j, i1, i2, i3)) = x[u] * sc;
+                                }
                             }
                         }
                     }
@@ -641,24 +745,38 @@ struct vm_kernel {
                 break;
             }
             case VM_ARGSORT: {
+                // a sub-group per row (n0 <= 128): lane holds 8 values; rank = values ordered before it
                 const int rows = a.ne[1] * a.ne[2] * a.ne[3];
                 const int n0   = a.ne[0];
                 const int asc  = I.ip[0] == 0;
-                for (int r = wgi; r < rows; r += nwg) {
+                for (int r = sgi; r < rows; r += nsg) {
                     const int i1 = r % a.ne[1], i2 = (r / a.ne[1]) % a.ne[2], i3 = r / (a.ne[1] * a.ne[2]);
-                    sycl::group_barrier(it.get_group());
-                    if (lid < n0) {
-                        sl[lid] = ldf(a, lid, i1, i2, i3);
+                    float     v[8];
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) {
+                        const int j = lane + u * VM_SG;
+                        v[u]        = j < n0 ? ldf(a, j, i1, i2, i3) : (asc ? INFINITY : -INFINITY);
                     }
-                    sycl::group_barrier(it.get_group());
-                    if (lid < n0) {
-                        const float v    = sl[lid];
-                        int         rank = 0;
-                        for (int j = 0; j < n0; ++j) {
-                            const float w = sl[j];
-                            rank += asc ? (w < v || (w == v && j < lid)) : (w > v || (w == v && j < lid));
+                    int rank[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+#pragma unroll 1
+                    for (int u2 = 0; u2 < 8; ++u2) {
+#pragma unroll 1
+                        for (int l2 = 0; l2 < VM_SG; ++l2) {
+                            const float w  = sycl::select_from_group(sg, v[u2], l2);
+                            const int   jw = l2 + u2 * VM_SG;
+#pragma unroll
+                            for (int u = 0; u < 8; ++u) {
+                                const int j = lane + u * VM_SG;
+                                rank[u] += asc ? (w < v[u] || (w == v[u] && jw < j)) : (w > v[u] || (w == v[u] && jw < j));
+                            }
                         }
-                        *(int32_t *) (d.data + off4(d, rank, i1, i2, i3)) = lid;
+                    }
+#pragma unroll
+                    for (int u = 0; u < 8; ++u) {
+                        const int j = lane + u * VM_SG;
+                        if (j < n0) {
+                            *(int32_t *) (d.data + off4(d, rank[u], i1, i2, i3)) = j;
+                        }
                     }
                 }
                 break;
@@ -670,10 +788,10 @@ struct vm_kernel {
                 const bool bf   = I.ip[0];
                 const int  mode = I.ip[1];
                 auto       lda  = [&](const char * ap, int q) {
-                    return bf ? (float) *(const sycl::ext::oneapi::bfloat16 *) (ap + (int64_t) q * a.nb[0]) :
-                                *(const float *) (ap + (int64_t) q * a.nb[0]);
+                    return bf ? (float) *(const sycl::ext::oneapi::bfloat16 *) (ap + q * a.nb[0]) :
+                                *(const float *) (ap + q * a.nb[0]);
                 };
-                if (mode == 1) {  // a work-group per output
+                if (mode == 1) {  // a work-group per output (long K)
                     for (int e = wgi; e < ne; e += nwg) {
                         int i, j, i2, i3;
                         unravel(e, d.ne, i, j, i2, i3);
@@ -682,7 +800,7 @@ struct vm_kernel {
                         for (int q = lid; q < K; q += VM_WGS) {
                             s += lda(ap, q) * ldf(b, q, j, i2, i3);
                         }
-                        s = sycl::reduce_over_group(it.get_group(), s, sycl::plus<float>());
+                        s = wg_reduce(it, sl, s, false);
                         if (lid == 0) {
                             *(float *) (d.data + off4(d, i, j, i2, i3)) = s;
                         }
@@ -692,20 +810,27 @@ struct vm_kernel {
                         int i, j, i2, i3;
                         unravel(e, d.ne, i, j, i2, i3);
                         const char * ap = a.data + off4(a, 0, i, i2 / r2, i3 / r3);
-                        float        s  = 0.0f;
-                        for (int q = 0; q < K; ++q) {
-                            s += lda(ap, q) * ldf(b, q, j, i2, i3);
+                        const char * bp = b.data + off4(b, 0, j, i2, i3);
+                        float        s0 = 0.0f, s1 = 0.0f;
+                        int          q  = 0;
+                        for (; q + 2 <= K; q += 2) {
+                            s0 += lda(ap, q) * *(const float *) (bp + q * b.nb[0]);
+                            s1 += lda(ap, q + 1) * *(const float *) (bp + (q + 1) * b.nb[0]);
                         }
-                        *(float *) (d.data + off4(d, i, j, i2, i3)) = s;
+                        if (q < K) {
+                            s0 += lda(ap, q) * *(const float *) (bp + q * b.nb[0]);
+                        }
+                        *(float *) (d.data + off4(d, i, j, i2, i3)) = s0 + s1;
                     }
                 } else {  // a sub-group per output
                     for (int e = sgi; e < ne; e += nsg) {
                         int i, j, i2, i3;
                         unravel(e, d.ne, i, j, i2, i3);
                         const char * ap = a.data + off4(a, 0, i, i2 / r2, i3 / r3);
+                        const char * bp = b.data + off4(b, 0, j, i2, i3);
                         float        s  = 0.0f;
                         for (int q = lane; q < K; q += VM_SG) {
-                            s += lda(ap, q) * ldf(b, q, j, i2, i3);
+                            s += lda(ap, q) * *(const float *) (bp + q * b.nb[0]);
                         }
                         s = sycl::reduce_over_group(sg, s, sycl::plus<float>());
                         if (lane == 0) {

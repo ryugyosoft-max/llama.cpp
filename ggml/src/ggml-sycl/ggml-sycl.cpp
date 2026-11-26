@@ -6823,7 +6823,13 @@ struct sycl_timeline {
             *ts = sycl::ext::oneapi::experimental::clock<sycl::ext::oneapi::experimental::clock_scope::sub_group>();
         });
     }
+    std::vector<std::string> rec_labels;  // labels of the stamps in the recorded SYCL graph, read after each replay
     void collect(sycl::queue & q) {
+        if (q.ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording) {
+            rec_labels = labels;
+            labels.clear();
+            return;
+        }
         if (labels.size() < 2) { labels.clear(); return; }
         std::vector<uint64_t> h(labels.size());
         q.memcpy(h.data(), dev, h.size() * sizeof(uint64_t)).wait();
@@ -7468,6 +7474,10 @@ static ggml_status ggml_backend_sycl_graph_compute_inner(ggml_backend_t backend,
             }
 
             sycl_ctx->stream()->ext_oneapi_graph(*(graph->exec_graph));
+            if (g_tl.on && !g_tl.rec_labels.empty()) {  // [a770] timeline of the replayed graph
+                g_tl.labels = g_tl.rec_labels;
+                g_tl.collect(*sycl_ctx->stream());
+            }
         } else {
             ggml_backend_sycl_graph_compute_impl(sycl_ctx, cgraph);
         }
