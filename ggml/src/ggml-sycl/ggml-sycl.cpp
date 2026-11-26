@@ -5192,7 +5192,8 @@ static bool can_use_mul_mat_q(const ggml_tensor * src0, const ggml_tensor * src1
 }
 
 static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
-    if (dst->op == GGML_OP_MUL_MAT && ggml_sycl_f32_gemv(ctx, src0, src1, dst)) {  // [a770]
+    if (dst->op == GGML_OP_MUL_MAT && (ggml_sycl_f32_gemv(ctx, src0, src1, dst) ||
+                                       ggml_sycl_f32_small_mm(ctx, src0, src1, dst))) {  // [a770]
         return;
     }
     scope_op_debug_print scope_dbg_print(__func__, dst, /*num_src=*/2);

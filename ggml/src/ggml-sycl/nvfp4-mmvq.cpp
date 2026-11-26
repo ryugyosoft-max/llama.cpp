@@ -215,3 +215,70 @@ bool ggml_sycl_f32_gemv(ggml_backend_sycl_context & ctx, const ggml_tensor * src
     });
     return true;
 }
+
+// [a770] f32 x f32 mat-mul with a tiny side (Inkling 2: the relative-bias table, K = 16, and the depth-mix
+// scores / weighted sums the mix fusion did not take, M and N up to 16 per token). dst[i, j, b] =
+// sum_k src0[k, i, b0] src1[k, j, b] with src0 broadcast over the batch dims. One work-item per output
+// for K <= 32, one sub-group per output for small M and N.
+bool ggml_sycl_f32_small_mm(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+                            ggml_tensor * dst) {
+    static const bool off = getenv("GGML_SYCL_F32_SMALL") && atoi(getenv("GGML_SYCL_F32_SMALL")) == 0;
+    if (off || src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+        src0->nb[0] != 4 || src1->nb[0] != 4 || !ggml_is_contiguous(dst) || src0->ne[0] != src1->ne[0] ||
+        src1->ne[2] % src0->ne[2] != 0 || src1->ne[3] % src0->ne[3] != 0) {
+        return false;
+    }
+    const int64_t K = src0->ne[0], M = src0->ne[1], N = src1->ne[1];
+    const int64_t B2 = src1->ne[2], B3 = src1->ne[3];
+    const bool    tinyK  = K <= 32;
+    const bool    tinyMN = M <= 16 && N <= 16 && K >= 64;
+    if (!tinyK && !tinyMN) {
+        return false;
+    }
+    const char *  a  = (const char *) src0->data;
+    const char *  b  = (const char *) src1->data;
+    float *       y  = (float *) dst->data;
+    const int64_t a1 = src0->nb[1], a2 = src0->nb[2], a3 = src0->nb[3];
+    const int64_t b1 = src1->nb[1], b2 = src1->nb[2], b3 = src1->nb[3];
+    const int64_t r2 = B2 / src0->ne[2], r3 = B3 / src0->ne[3];
+    const int64_t nout = M * N * B2 * B3;
+    if (tinyK) {
+        const int Ki = (int) K;
+        ctx.stream()->parallel_for(sycl::range<1>(nout), [=](sycl::id<1> id) {
+            int64_t       o  = id[0];
+            const int64_t i  = o % M; o /= M;
+            const int64_t j  = o % N; o /= N;
+            const int64_t i2 = o % B2;
+            const int64_t i3 = o / B2;
+            const float * ap = (const float *) (a + i * a1 + (i2 / r2) * a2 + (i3 / r3) * a3);
+            const float * bp = (const float *) (b + j * b1 + i2 * b2 + i3 * b3);
+            float         s  = 0.0f;
+            for (int k = 0; k < Ki; ++k) {
+                s += ap[k] * bp[k];
+            }
+            y[id[0]] = s;
+        });
+    } else {
+        ctx.stream()->parallel_for(
+            sycl::nd_range<1>(sycl::range<1>(nout * 16), sycl::range<1>(16)),
+            [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                int64_t       o  = it.get_group(0);
+                const int     ln = it.get_local_id(0);
+                const int64_t i  = o % M; o /= M;
+                const int64_t j  = o % N; o /= N;
+                const int64_t i2 = o % B2;
+                const int64_t i3 = o / B2;
+                const float * ap = (const float *) (a + i * a1 + (i2 / r2) * a2 + (i3 / r3) * a3);
+                const float * bp = (const float *) (b + j * b1 + i2 * b2 + i3 * b3);
+                float         s  = 0.0f;
+                for (int64_t k = ln; k < K; k += 16) {
+                    s += ap[k] * bp[k];
+                }
+                s = sycl::reduce_over_group(it.get_sub_group(), s, sycl::plus<float>());
+                if (ln == 0) {
+                    y[it.get_group(0)] = s;
+                }
+            });
+    }
+    return true;
+}

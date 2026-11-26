@@ -8,3 +8,7 @@ bool ggml_sycl_nvfp4_mmvq_id(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
 // [a770] f32 weights x a few f32 columns; false when the shapes do not fit
 bool ggml_sycl_f32_gemv(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                         ggml_tensor * dst);
+
+// [a770] f32 x f32 mat-mul with K <= 32, or M, N <= 16; false when it does not apply
+bool ggml_sycl_f32_small_mm(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
+                            ggml_tensor * dst);
