@@ -155,64 +155,80 @@ bool ggml_sycl_f32_gemv(ggml_backend_sycl_context & ctx, const ggml_tensor * src
     const int64_t     K     = src0->ne[0];
     const int64_t     N     = src0->ne[1];
     const int64_t     ncols = src1->ne[1] * src1->ne[2] * src1->ne[3];
-    if (off || src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
+    const bool        bf16  = src0->type == GGML_TYPE_BF16;
+    if (off || (src0->type != GGML_TYPE_F32 && !bf16) || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 ||
         !ggml_is_contiguous(src0) || src0->ne[2] != 1 || src0->ne[3] != 1 || ncols > 8 || K % 4 != 0 ||
         src1->ne[0] != K || !ggml_is_contiguous(src1) || !ggml_is_contiguous(dst) ||
         ((uintptr_t) src0->data % 16) != 0 || ((uintptr_t) src1->data % 16) != 0) {
         return false;
     }
-    const float * w  = (const float *) src0->data;
+    const void *  w  = src0->data;
     const float * x  = (const float *) src1->data;
     float *       y  = (float *) dst->data;
     const int     nc = (int) ncols;
-    // one work-group of WG work-items per row, the float4s of the row spread over it
+    // one work-group of WG work-items per row, the 4-value groups of the row spread over it
     const int     K4 = (int) (K / 4);
     const int     WG = K4 >= 512 ? 256 : 16;
-    ctx.stream()->submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<float, 1> red(sycl::range<1>(8 * 16), cgh);
-        cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(N * WG), sycl::range<1>(WG)),
-                         [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
-            const int64_t        r    = it.get_group(0);
-            const int            tid  = it.get_local_id(0);
-            float                acc[8] = {};
-            const sycl::float4 * wr   = (const sycl::float4 *) (w + r * K);
-            for (int k = tid; k < K4; k += WG) {
-                const sycl::float4 wv = wr[k];
-                for (int c = 0; c < nc; ++c) {
-                    const sycl::float4 xv = ((const sycl::float4 *) (x + c * K))[k];
-                    acc[c] += wv[0] * xv[0] + wv[1] * xv[1] + wv[2] * xv[2] + wv[3] * xv[3];
+    auto launch = [&](auto bf_tag) {
+        constexpr bool BF = decltype(bf_tag)::value;
+        ctx.stream()->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<float, 1> red(sycl::range<1>(8 * 16), cgh);
+            cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(N * WG), sycl::range<1>(WG)),
+                             [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+                const int64_t r    = it.get_group(0);
+                const int     tid  = it.get_local_id(0);
+                float         acc[8] = {};
+                for (int k = tid; k < K4; k += WG) {
+                    sycl::float4 wv;
+                    if constexpr (BF) {
+                        const sycl::uint2 u  = ((const sycl::uint2 *) ((const uint16_t *) w + r * K))[k];
+                        const uint32_t    u0 = u.x(), u1 = u.y();
+                        wv = sycl::float4(sycl::bit_cast<float>(u0 << 16), sycl::bit_cast<float>(u0 & 0xFFFF0000u),
+                                          sycl::bit_cast<float>(u1 << 16), sycl::bit_cast<float>(u1 & 0xFFFF0000u));
+                    } else {
+                        wv = ((const sycl::float4 *) ((const float *) w + r * K))[k];
+                    }
+                    for (int c = 0; c < nc; ++c) {
+                        const sycl::float4 xv = ((const sycl::float4 *) (x + c * K))[k];
+                        acc[c] += wv[0] * xv[0] + wv[1] * xv[1] + wv[2] * xv[2] + wv[3] * xv[3];
+                    }
                 }
-            }
-            const sycl::sub_group sg = it.get_sub_group();
-            for (int c = 0; c < nc; ++c) {
-                acc[c] = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
-            }
-            if (WG == 16) {
+                const sycl::sub_group sg = it.get_sub_group();
+                for (int c = 0; c < nc; ++c) {
+                    acc[c] = sycl::reduce_over_group(sg, acc[c], sycl::plus<float>());
+                }
+                if (WG == 16) {
+                    if (tid < nc) {
+                        float v = 0.0f;
+                        for (int c = 0; c < nc; ++c) {
+                            v = c == tid ? acc[c] : v;
+                        }
+                        y[tid * N + r] = v;
+                    }
+                    return;
+                }
+                const int sgi = tid / 16;
+                if (tid % 16 == 0) {
+                    for (int c = 0; c < nc; ++c) {
+                        red[c * 16 + sgi] = acc[c];
+                    }
+                }
+                sycl::group_barrier(it.get_group());
                 if (tid < nc) {
                     float v = 0.0f;
-                    for (int c = 0; c < nc; ++c) {
-                        v = c == tid ? acc[c] : v;
+                    for (int j = 0; j < WG / 16; ++j) {
+                        v += red[tid * 16 + j];
                     }
                     y[tid * N + r] = v;
                 }
-                return;
-            }
-            const int sgi = tid / 16;
-            if (tid % 16 == 0) {
-                for (int c = 0; c < nc; ++c) {
-                    red[c * 16 + sgi] = acc[c];
-                }
-            }
-            sycl::group_barrier(it.get_group());
-            if (tid < nc) {
-                float v = 0.0f;
-                for (int j = 0; j < WG / 16; ++j) {
-                    v += red[tid * 16 + j];
-                }
-                y[tid * N + r] = v;
-            }
+            });
         });
-    });
+    };
+    if (bf16) {
+        launch(std::true_type{});
+    } else {
+        launch(std::false_type{});
+    }
     return true;
 }
 
