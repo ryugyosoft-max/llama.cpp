@@ -1412,6 +1412,9 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct g
 // (row gathers, decode) is most of the instructions of a k step; it is now spent once per 64 columns instead of
 // per 32. The k loop is instantiated for 64 and for 32 columns (an empty second tile) and has no branches inside
 // a step, so the compiler can hoist the B loads and interleave the dpas chains.
+#ifndef GG_PRE_B
+#define GG_PRE_B 2
+#endif
 template <typename block_q_t, typename T, bool AOS, typename A> struct grouped_gemm_esimd_kernel2 {
     using F = grouped_gemm_esimd_a<block_q_t, A::MR>;
 
@@ -1448,20 +1451,22 @@ template <typename block_q_t, typename T, bool AOS, typename A> struct grouped_g
         const int        nstep = K / GROUPED_GEMM_QK;
         constexpr int    KPB   = F::qk / GROUPED_GEMM_QK;
         typename F::sb_t sb;
-        typename F::raw  rn;
-        F::load_sb(sb, sl, 0);
-        F::load(rn, sb, sl, 0, 0);
         for (int kb = 0; kb < nstep; ++kb) {
-            typename F::raw r = rn;
-            if (kb + 1 < nstep) {
-                const int jn = (kb + 1) % KPB;
-                if (jn == 0) {
-                    F::load_sb(sb, sl, (kb + 1) / KPB);
-                }
-                F::load(rn, sb, sl, kb + 1, jn);
+            typename F::raw r;
+            if (kb % KPB == 0) {
+                F::load_sb(sb, sl, kb / KPB);
             }
+            F::load(r, sb, sl, kb, kb % KPB);
             const uint32_t * bt0 = bp + ((size_t) t * nstep + kb) * (16 * BN);
             const uint32_t * bt1 = bp + ((size_t) (t + 1) * nstep + kb) * (16 * BN);
+            // the first PRE column tiles of B are loaded before the decode, so their latency overlaps it
+            constexpr int PRE = SKIP ? 0 : GG_PRE_B;
+            simd<uint32_t, 16 * NW> bpre[PRE > 0 ? PRE : 1];
+#pragma unroll
+            for (int q = 0; q < PRE; ++q) {
+                bpre[q] = block_load<uint32_t, 16 * NW>(q < NT ? bt0 + q * 16 * NW : bt1 + (q - NT) * 16 * NW,
+                                                        overaligned_tag<16>{});
+            }
 
             grouped_gemm_esimd::a_halves av[RG];
             if constexpr (F::whole) {
@@ -1487,7 +1492,12 @@ template <typename block_q_t, typename T, bool AOS, typename A> struct grouped_g
                     }
                 }
                 const uint32_t *        src = q < NT ? bt0 + q * 16 * NW : bt1 + (q - NT) * 16 * NW;
-                simd<uint32_t, 16 * NW> b   = block_load<uint32_t, 16 * NW>(src, overaligned_tag<16>{});
+                simd<uint32_t, 16 * NW> b;
+                if (q < PRE) {
+                    b = bpre[q < PRE ? q : 0];
+                } else {
+                    b = block_load<uint32_t, 16 * NW>(src, overaligned_tag<16>{});
+                }
 #pragma unroll
                 for (int g = 0; g < RG; ++g) {
 #pragma unroll
