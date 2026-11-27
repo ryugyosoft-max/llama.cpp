@@ -715,16 +715,32 @@ static int ink_fuse_control(ggml_backend_sycl_context & ctx, ggml_cgraph * g, in
 // 6. depth mix (inkling2 graph::mix): states = [S; rms_norm(cur)] (S: earlier normalized blocks, optional),
 //    scores = softmax(states^T q / sqrt(n_embd)) over the states, out[j, :, t] = sum_i scores[i, j] states[i]
 //    RMS_NORM(cur) [CONCAT(S, .)] [REPEAT(q)] MUL_MAT(states, q) SOFT_MAX CONT(transpose(states)) MUL_MAT(sm, .)
-static int ink_fuse_mix(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i, bool prompt_only) {
+static bool ink_mix_pre() {
+    static const bool v = !getenv("GGML_SYCL_INK_MIX_PRE") || atoi(getenv("GGML_SYCL_INK_MIX_PRE"));
+    return v;
+}
+static bool ink_mix_out() {
+    static const bool v = !getenv("GGML_SYCL_INK_MIX_OUT") || atoi(getenv("GGML_SYCL_INK_MIX_OUT"));
+    return v;
+}
+static int ink_fuse_mix(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i, bool prompt_only,
+                        bool (*compute)(ggml_backend_sycl_context &, ggml_tensor *)) {
     int ix[7];
     const int nf = ink_collect(g, i, 7, ix);
     if (nf < 5) {
         return -1;
     }
     int           k   = 0;
-    ggml_tensor * rn  = g->nodes[ix[k++]];
+    ggml_tensor * rn  = nullptr;
     ggml_tensor * cc  = nullptr;
-    if (rn->op != GGML_OP_RMS_NORM) {
+    // [a770] prompt batches: the norm of cur may come from an earlier node (graph::mix_stack caches it), then the
+    // pattern starts at the CONCAT or the REPEAT
+    bool          rn_pre = false;
+    if (g->nodes[ix[0]]->op == GGML_OP_RMS_NORM) {
+        rn = g->nodes[ix[k++]];
+    } else if (prompt_only && ink_mix_pre() && (g->nodes[ix[0]]->op == GGML_OP_CONCAT || g->nodes[ix[0]]->op == GGML_OP_REPEAT)) {
+        rn_pre = true;
+    } else {
         return -1;
     }
     if (g->nodes[ix[k]]->op == GGML_OP_CONCAT) {
@@ -744,6 +760,16 @@ static int ink_fuse_mix(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
     const int     nn = k + 4;
     if (m1->op != GGML_OP_MUL_MAT || sm->op != GGML_OP_SOFT_MAX || ct->op != GGML_OP_CONT || m2->op != GGML_OP_MUL_MAT) {
         return -1;
+    }
+    if (rn_pre) {
+        ggml_tensor * st = cc ? cc->src[1] : m1->src[0];
+        if (st && st->op != GGML_OP_RMS_NORM && st->view_src) {
+            st = st->view_src;
+        }
+        if (!st || st->op != GGML_OP_RMS_NORM) {
+            return -1;
+        }
+        rn = st;
     }
     const ggml_tensor * states = cc ? cc : rn;
     // rms_norm input is cur reshaped to [n_embd, 1, n_tokens]; with a concat the norm is its src[1] (maybe a view)
@@ -790,14 +816,27 @@ static int ink_fuse_mix(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
     if (!ggml_is_contiguous_rows(cur) && !ggml_is_contiguous(cur)) {
         return -1;
     }
+    // [a770] the norm of cur is also a block of later stacks (graph::mix_stack caches it): then it is computed by
+    // its own kernel first and the fused kernel does the rest (a third of the prompt mixes ran unfused for this)
+    bool rn_out = false;
     for (int j = 0; j + 1 < nn; ++j) {
         if (!ink_uses_inside(g, ix[j], ix, nn)) {
+            if (j == 0 && !rn_pre && prompt_only && compute && ink_mix_out()) {
+                rn_out = true;
+                continue;
+            }
             return -1;
         }
     }
-    ink_out       o(ctx, m2, { cur, S, q });
-    const float * cp   = (const float *) cur->data;
-    const int64_t cs   = cur->ne[1] == 1 ? cur->nb[2] / 4 : cur->nb[1] / 4;  // token stride
+    if (rn_out) {
+        compute(ctx, rn);
+    }
+    ink_out       o(ctx, m2, { rn_pre ? (const ggml_tensor *) rn : cur, S, q });
+    // rn_pre: cur's buffer may be reused by now; the earlier norm's output is read instead, as is (rs = 1)
+    const ggml_tensor * cn = rn_pre ? rn : cur;
+    const float * cp   = (const float *) cn->data;
+    const int64_t cs   = cn->ne[1] == 1 ? cn->nb[2] / 4 : cn->nb[1] / 4;  // token stride
+    const bool    pre  = rn_pre;
     const float * Sp   = S ? (const float *) S->data : nullptr;
     const int64_t Ss1  = S ? S->nb[1] / 4 : 0, Ss2 = S ? S->nb[2] / 4 : 0;
     const float * qp   = (const float *) q->data;
@@ -822,7 +861,7 @@ static int ink_fuse_mix(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
                 ss += crow[d] * crow[d];
             }
             ss = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
-            const float rs = sycl::rsqrt(ss / ne + eps);
+            const float rs = pre ? 1.0f : sycl::rsqrt(ss / ne + eps);
             // scores: partial dots for (state, query)
             float acc[16][4];
 #pragma unroll
@@ -1460,7 +1499,7 @@ int ggml_sycl_ink_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
             break;
         case GGML_OP_RMS_NORM:
             if (m & (32 | 8192)) {
-                r = ink_fuse_mix(ctx, g, i, !(m & 32));
+                r = ink_fuse_mix(ctx, g, i, !(m & 32), compute);
             }
             break;
         case GGML_OP_SSM_CONV:
@@ -1480,6 +1519,9 @@ int ggml_sycl_ink_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
             if (r < 0 && (m & 256)) {
                 r = ink_fuse_ctrl_in(ctx, g, i);
             }
+            if (r < 0 && (m & 8192)) {
+                r = ink_fuse_mix(ctx, g, i, true, compute);
+            }
             break;
         case GGML_OP_REPEAT:
             if (m & 1024) {
@@ -1490,6 +1532,9 @@ int ggml_sycl_ink_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
             }
             if (r < 0 && (m & 2)) {
                 r = ink_fuse_expert_scale(ctx, g, i);
+            }
+            if (r < 0 && (m & 8192) && node->ne[0] > 1) {
+                r = ink_fuse_mix(ctx, g, i, true, compute);
             }
             break;
         case GGML_OP_MUL:
