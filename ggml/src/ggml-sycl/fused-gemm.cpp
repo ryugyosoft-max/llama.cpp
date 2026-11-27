@@ -1434,16 +1434,17 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
         typename S::tsb * packed = packed_b.get();
         using E = typename S::EB;
         constexpr int V = S::VNNI;
-        bool tiled = false;
+        int tmode = 0;
         if constexpr (fg_esimd_combo<S>() && V == 2) {
             fg_visit_type(src0_type, reordered, [&](auto tag) {
                 using T = decltype(tag);
                 if constexpr (ggml_sycl_grouped_gemm_esimd_has<typename T::type>) {
-                    tiled = ggml_sycl_grouped_gemm_esimd_tiled_b<typename T::type, S::SG>(
+                    tmode = ggml_sycl_grouped_gemm_esimd_tiled_b<typename T::type, S::SG>(
                         (const char *) src0_base, expert_stride, (int) M, (int) K, reordered, packed, Npad);
                 }
             });
         }
+        const bool tiled = tmode > 0, kperm = tmode == 2;
         const int nstep_b = (int) (K / 32);
         stream->parallel_for(sycl::range<1>((size_t) Npad * (K / V)), [=](sycl::id<1> id) {
             const size_t idx = id[0];
@@ -1454,10 +1455,14 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
             typename S::tsb vals[V] = {};
             if (row < tile.n1) {
                 const mmid_row_mapping mapping = src1.map[row];
-                const float * in = (const float *) (src1.base + (mapping.i1 % src1.ne1) * src1.nb1 + mapping.i2 * src1.nb2) + V * kq;
+                const float * in = (const float *) (src1.base + (mapping.i1 % src1.ne1) * src1.nb1 + mapping.i2 * src1.nb2);
+                // the two k of this pair: 2kq, 2kq + 1, or with kperm (k step of 16 pairs, half h, b) k = 8e + b
+                const int kp = kq % 16;
+                const int k0 = kperm ? (kq - kp) * 2 + (kp / 8) * 16 + kp % 8 : V * kq;
+                const int ks = kperm ? 8 : 1;
 #pragma unroll
                 for (int v = 0; v < V; ++v) {
-                    vals[v] = E::cvt(in[v]);
+                    vals[v] = E::cvt(in[k0 + v * ks]);
                 }
             }
             size_t o;

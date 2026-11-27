@@ -33,8 +33,9 @@ bool ggml_sycl_grouped_gemm_esimd(const char * src0_dd, size_t expert_stride, co
 
 // [a770] true when the kernel above runs for these shapes with B packed tiled: per tile, per 32-value k step, per
 // NW-column dpas operand 16 x NW contiguous dwords (archs without 2D block loads; GGML_SYCL_GG_TILED_B=0 off)
+// 0: no, 1: tiled, 2: tiled with the k order of each 16-value half permuted (position 2b + e holds k = 8e + b)
 template <typename block_q_t, int NW>
-bool ggml_sycl_grouped_gemm_esimd_tiled_b(const char * src0_dd, size_t expert_stride, int M, int K, bool reordered,
+int ggml_sycl_grouped_gemm_esimd_tiled_b(const char * src0_dd, size_t expert_stride, int M, int K, bool reordered,
                                           const void * packed, int Npad);
 
 // GGML_SYCL_MMID_ESIMD: 1 (default) takes the ESIMD kernel above where it applies, 0 never does
