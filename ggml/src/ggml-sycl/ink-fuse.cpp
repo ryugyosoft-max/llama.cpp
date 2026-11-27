@@ -825,6 +825,61 @@ static int ink_fuse_conv(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i
     const int64_t xs1 = x->nb[1] / 4, xs2 = x->nb[2] / 4;
     const float   s   = ink_scale_of(sc);
     const int     ncv = (int) nc;
+    if (T >= 16 && C * T * S < INT32_MAX && xs1 * C < INT32_MAX) {
+        // [a770] prompt batches: x is time-major per channel and the output channel-major, so one of the two sides
+        // was a stride-1027 gather per work-item (5x the bandwidth time). A work-group stages 32 channels x 64
+        // tokens (+ the taps before) of x in SLM with reads along time, then writes along the channels.
+        constexpr int CB = 32, TB = 64, WG = 256, XW = TB + 7;
+        const int     Ci = (int) C, Ti = (int) T, xs1i = (int) xs1;
+        const int64_t ncb = (C + CB - 1) / CB, ntb = (T + TB - 1) / TB;
+        const int     xlen = (int) x->ne[0];
+        ctx.stream()->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<float, 1> sx(sycl::range<1>(CB * XW), cgh);
+            cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) (ncb * ntb * S) * WG), sycl::range<1>(WG)),
+                             [=](sycl::nd_item<1> it) {
+                const int g   = (int) it.get_group(0);
+                const int cb  = g % (int) ncb;
+                const int tb  = (g / (int) ncb) % (int) ntb;
+                const int sq  = g / (int) (ncb * ntb);
+                const int c0  = cb * CB, t0 = tb * TB;
+                const int tid = (int) it.get_local_id(0);
+                const int nx  = TB + ncv - 1;
+                const float * xs = xp + (size_t) sq * xs2;
+                for (int e = tid; e < CB * nx; e += WG) {
+                    const int cl = e / nx, j = e - cl * nx;
+                    const int c = c0 + cl, t = t0 + j;
+                    sx[cl * XW + j] = c < Ci && t < xlen ? xs[c * xs1i + t] : 0.0f;
+                }
+                sycl::group_barrier(it.get_group());
+                const int cl = tid % CB, c = c0 + cl;
+                if (c >= Ci) {
+                    return;
+                }
+                float wv[8];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    wv[k] = k < ncv ? wp[c * ncv + k] : 0.0f;
+                }
+                for (int tt = tid / CB; tt < TB; tt += WG / CB) {
+                    const int t = t0 + tt;
+                    if (t >= Ti) {
+                        break;
+                    }
+                    float a = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        if (k < ncv) {
+                            a += sx[cl * XW + tt + k] * wv[k];
+                        }
+                    }
+                    const size_t o_i = (size_t) c + (size_t) Ci * ((size_t) t + (size_t) Ti * sq);
+                    op[o_i] = (cp[o_i] + a) * s;
+                }
+            });
+        });
+        o.finish(ctx);
+        return ix[2];
+    }
     ctx.stream()->parallel_for(sycl::range<1>(C * T * S), [=](sycl::id<1> id) {
         const int64_t c  = (int) id[0] % (int) C;
         const int64_t r  = (int) id[0] / (int) C;
