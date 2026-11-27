@@ -6829,6 +6829,10 @@ struct sycl_timeline {
         });
     }
     std::vector<std::string> rec_labels;  // labels of the stamps in the recorded SYCL graph, read after each replay
+    // GGML_SYCL_TIMELINE_SEQ=1: also the time per stamp in graph order (label + node name), averaged
+    bool                     seq = getenv("GGML_SYCL_TIMELINE_SEQ") != nullptr;
+    std::vector<double>      seq_acc;
+    std::vector<std::string> seq_lab;
     void collect(sycl::queue & q) {
         if (q.ext_oneapi_get_state() == sycl::ext::oneapi::experimental::queue_state::recording) {
             rec_labels = labels;
@@ -6847,6 +6851,15 @@ struct sycl_timeline {
             a.second++;
         }
         total_ticks += (double) (h.back() - h.front());
+        if (seq) {
+            if (seq_acc.size() != labels.size()) {
+                seq_acc.assign(labels.size(), 0.0);
+            }
+            seq_lab = labels;
+            for (size_t k = 0; k + 1 < h.size(); ++k) {
+                seq_acc[k] += (double) (h[k + 1] - h[k]);
+            }
+        }
         labels.clear();
         static const long every = getenv("GGML_SYCL_TIMELINE_EVERY") ? atol(getenv("GGML_SYCL_TIMELINE_EVERY")) : 256;
         if (++graphs == every) {
@@ -6859,6 +6872,10 @@ struct sycl_timeline {
                 fprintf(stderr, "timeline:   %-34s %5.1f %%  (%.1f per graph, %.2f Mticks/graph)\n", v[i].second.c_str(),
                         100.0 * v[i].first / total_ticks, (double) a.second / graphs, a.first / graphs / 1e6);
             }
+            for (size_t k = 0; seq && k < seq_lab.size(); ++k) {
+                fprintf(stderr, "tlseq: %4zu %8.2f us  %s\n", k, seq_acc[k] / graphs / 2260.0, seq_lab[k].c_str());
+            }
+            seq_acc.clear();
             graphs = 0; total_ticks = 0; per.clear();
         }
     }
@@ -6937,7 +6954,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             // [a770] a node of a chain kernel: the chain runs at its last node
             if (chain_role == 2) {
                 if (tl_on) {
-                    g_tl.stamp(*sycl_ctx->stream(), ggml_sycl_chain_label(i));
+                    g_tl.stamp(*sycl_ctx->stream(), g_tl.seq ? std::string(ggml_sycl_chain_label(i)) + " @ " + node->name : std::string(ggml_sycl_chain_label(i)));
                 }
                 if (g_rec_count) {
                     ggml_sycl_rec_stats(ggml_sycl_chain_label(i), false);
@@ -6963,7 +6980,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             }
         }
         if (tl_on) {
-            g_tl.stamp(*sycl_ctx->stream(), sycl_timeline::label(node));
+            g_tl.stamp(*sycl_ctx->stream(), g_tl.seq ? sycl_timeline::label(node) + " @ " + node->name : sycl_timeline::label(node));
         }
         if (g_rec_count) {
             ggml_sycl_rec_stats(sycl_timeline::label(node), false);

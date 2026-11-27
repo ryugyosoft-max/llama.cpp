@@ -1009,6 +1009,181 @@ struct fa_merge_kernel {
     auto get(syclexp::properties_tag) const { return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
 };
 
+// ---- loop controls (inkling2 graph::control), up to 4 of a layer at once, each with the norm that follows ----------
+//   g[r]   = down[r] . [cur / rms(cur); msg / rms(msg)]                          (R = 64 rows of 2 E floats)
+//   out[d] = cur[d] - tanh(forget[d] . g) cur[d] + tanh(gain[d] . g) msg[d]      (2 x [R, E])
+//   dst[d] = out[d] / rms(out) * nw[d]
+// 2.4 MB of f32 weights per control: three kernels, every thread issues all its loads first.
+constexpr int CT_E = 2304, CT_R = 64;
+constexpr int CT_S = 8;                 // threads per row of down
+constexpr int CT_L = CT_E / CT_S;       // 288 dims each: 4 loads of 64 and one of 32
+struct ctl_par {
+    const float * cur[4] = {}, * msg[4] = {};
+    const float * wd[4] = {}, * wf[4] = {}, * wg[4] = {}, * nw[4] = {};
+    float *       part[4] = {};  // [2 R + 16]: down . cur per row, down . msg per row, sum(cur^2), sum(msg^2)
+    float *       out[4] = {}, * dst[4] = {};
+    float         eps[4] = {}, neps[4] = {};
+    int32_t       n = 0;
+};
+template <typename T> ESIMD_INLINE T ct_pick(const T * a, int c) {
+    T v = a[0];
+    v   = c == 1 ? a[1] : v;
+    v   = c == 2 ? a[2] : v;
+    v   = c == 3 ? a[3] : v;
+    return v;
+}
+// N sums of 64 at once, level by level (see ch_sums64)
+template <int N> ESIMD_INLINE esimd::simd<float, N> ct_sums(esimd::simd<float, 64> * v) {
+    using namespace esimd;
+    simd<float, 32> a[N];
+    simd<float, 16> b[N];
+    simd<float, 8>  c[N];
+    simd<float, 4>  d[N];
+    simd<float, 2>  e[N];
+    simd<float, N>  out;
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        a[i] = v[i].template select<32, 1>(0) + v[i].template select<32, 1>(32);
+    }
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        b[i] = a[i].template select<16, 1>(0) + a[i].template select<16, 1>(16);
+    }
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        c[i] = b[i].template select<8, 1>(0) + b[i].template select<8, 1>(8);
+    }
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        d[i] = c[i].template select<4, 1>(0) + c[i].template select<4, 1>(4);
+    }
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        e[i] = d[i].template select<2, 1>(0) + d[i].template select<2, 1>(2);
+    }
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        out[i] = (float) e[i][0] + (float) e[i][1];
+    }
+    return out;
+}
+
+// k1: one work-group of CT_S threads per (control, row of down)
+struct ctl_down_kernel {
+    ctl_par P;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        using namespace esimd;
+        slm_init<256>();
+        const int     wgi = (int) it.get_group(0);
+        const int     s   = (int) it.get_local_id(0);
+        const int     c   = wgi / CT_R, r = wgi % CT_R;
+        const float * cu  = ct_pick(P.cur, c) + s * CT_L;
+        const float * ms  = ct_pick(P.msg, c) + s * CT_L;
+        const float * w   = ct_pick(P.wd, c) + r * (2 * CT_E) + s * CT_L;
+        float *       pt  = ct_pick(P.part, c);
+        simd<float, 64> a[4], b[4], wc[4], wm[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            wc[i] = block_load<float, 64>(w + 64 * i, lp);
+            wm[i] = block_load<float, 64>(w + CT_E + 64 * i, lp);
+            a[i]  = block_load<float, 64>(cu + 64 * i, lp);
+            b[i]  = block_load<float, 64>(ms + 64 * i, lp);
+        }
+        simd<float, 32> wc4 = block_load<float, 32>(w + 256, lp), wm4 = block_load<float, 32>(w + CT_E + 256, lp);
+        simd<float, 32> a4 = block_load<float, 32>(cu + 256, lp), b4 = block_load<float, 32>(ms + 256, lp);
+        simd<float, 64> v[4];
+        v[0]                          = (a[0] * wc[0] + a[1] * wc[1]) + (a[2] * wc[2] + a[3] * wc[3]);
+        v[1]                          = (b[0] * wm[0] + b[1] * wm[1]) + (b[2] * wm[2] + b[3] * wm[3]);
+        v[0].template select<32, 1>(0) += a4 * wc4;
+        v[1].template select<32, 1>(0) += b4 * wm4;
+        simd<float, 4> o = 0.0f;
+        if (r == 0) {
+            v[2]                          = (a[0] * a[0] + a[1] * a[1]) + (a[2] * a[2] + a[3] * a[3]);
+            v[3]                          = (b[0] * b[0] + b[1] * b[1]) + (b[2] * b[2] + b[3] * b[3]);
+            v[2].template select<32, 1>(0) += a4 * a4;
+            v[3].template select<32, 1>(0) += b4 * b4;
+            o = ct_sums<4>(v);
+        } else {
+            o.template select<2, 1>(0) = ct_sums<2>(v);
+        }
+        slm_block_store<float, 4>(16 * s, o);
+        barrier();
+        if (s == 0) {
+            simd<float, 32> q = slm_block_load<float, 32>(0);
+            simd<float, 16> h = q.template select<16, 1>(0) + q.template select<16, 1>(16);
+            simd<float, 8>  e = h.template select<8, 1>(0) + h.template select<8, 1>(8);
+            simd<float, 4>  f = e.template select<4, 1>(0) + e.template select<4, 1>(4);
+            block_store<float, 1>(pt + r, simd<float, 1>((float) f[0]), sp);
+            block_store<float, 1>(pt + CT_R + r, simd<float, 1>((float) f[1]), sp);
+            if (r == 0) {
+                block_store<float, 2>(pt + 2 * CT_R, simd<float, 2>(f.template select<2, 1>(2)), sp);
+            }
+        }
+    }
+    auto get(syclexp::properties_tag) const { return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
+};
+
+// k2: ND dims per thread
+template <int ND> struct ctl_out_kernel {
+    static constexpr int per = CT_E / ND;  // threads per control
+    ctl_par P;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        using namespace esimd;
+        const int     id = (int) it.get_global_id(0);
+        const int     c  = id / per;
+        const int     d0 = (id - c * per) * ND;
+        const float * wf = ct_pick(P.wf, c) + d0 * CT_R;
+        const float * wg = ct_pick(P.wg, c) + d0 * CT_R;
+        const float * pt = ct_pick(P.part, c);
+        const float   eps = ct_pick(P.eps, c);
+        simd<float, 64> V[2 * ND];
+#pragma unroll
+        for (int i = 0; i < ND; ++i) {
+            V[i]      = block_load<float, 64>(wf + CT_R * i, lp);
+            V[ND + i] = block_load<float, 64>(wg + CT_R * i, lp);
+        }
+        simd<float, 64> dc = block_load<float, 64>(pt, lp), dm = block_load<float, 64>(pt + CT_R, lp);
+        simd<float, 2>  ss = block_load<float, 2>(pt + 2 * CT_R, lp);
+        simd<float, ND> cu = block_load<float, ND>(ct_pick(P.cur, c) + d0, lp);
+        simd<float, ND> ms = block_load<float, ND>(ct_pick(P.msg, c) + d0, lp);
+        ss                 = esimd::inv(esimd::sqrt(ss * (1.0f / CT_E) + eps));
+        simd<float, 64> g  = dc * (float) ss[0] + dm * (float) ss[1];
+#pragma unroll
+        for (int i = 0; i < 2 * ND; ++i) {
+            V[i] = V[i] * g;
+        }
+        simd<float, 2 * ND> z = ct_sums<2 * ND>(V);
+        z                     = esimd::max<float, 2 * ND>(esimd::min<float, 2 * ND>(z, simd<float, 2 * ND>(20.0f)), simd<float, 2 * ND>(-20.0f));
+        simd<float, 2 * ND> t = 1.0f - 2.0f / (esimd::exp(simd<float, 2 * ND>(z + z)) + 1.0f);
+        simd<float, ND> tf = t.template select<ND, 1>(0), tg = t.template select<ND, 1>(ND);
+        block_store<float, ND>(ct_pick(P.out, c) + d0, (cu - tf * cu) + tg * ms, sp);
+    }
+    auto get(syclexp::properties_tag) const { return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
+};
+
+// k3: the norm, one work-group of CT_E / 64 threads per control
+struct ctl_norm_kernel {
+    static constexpr int NT = CT_E / 64;
+    ctl_par P;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        using namespace esimd;
+        slm_init<256>();
+        const int       c = (int) it.get_group(0);
+        const int       t = (int) it.get_local_id(0);
+        simd<float, 64> x = block_load<float, 64>(ct_pick(P.out, c) + 64 * t, lp);
+        simd<float, 64> w = block_load<float, 64>(ct_pick(P.nw, c) + 64 * t, lp);
+        simd<float, 64> q = x * x;
+        slm_scatter<float, 1>(simd<uint32_t, 1>((uint32_t) (4 * t)), simd<float, 1>(ch_sum64(q)));
+        barrier();
+        const float f = 1.0f / ch_sqrt(ch_rowsum(0, NT) / (float) CT_E + ct_pick(P.neps, c));
+        block_store<float, 64>(ct_pick(P.dst, c) + 64 * t, x * f * w, sp);
+    }
+    auto get(syclexp::properties_tag) const { return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
+};
+
 #undef CH_STAMP
 
 }  // namespace ink_chain

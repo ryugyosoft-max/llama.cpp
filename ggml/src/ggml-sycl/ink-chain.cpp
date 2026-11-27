@@ -11,7 +11,7 @@
 // overwrites what the chain reads after it was made, reads or overwrites what the chain writes, or reads one of the
 // intermediates that are no longer computed.
 //
-// GGML_SYCL_CHAIN=mask (1 attention prep, 2 mix, 4 attention, 8 projections (off), 16 controls; 256 no state copy),
+// GGML_SYCL_CHAIN=mask (1 attention prep, 2 mix, 4 attention, 8 projections (off), 16 loop controls; 256 no state copy),
 // GGML_SYCL_CHAIN_DEBUG=1,
 // GGML_SYCL_CHAIN_CHECK=1 (direct mode
 // only, GGML_SYCL_ENABLE_GRAPH=0: every chain against the regular kernels of its nodes).
@@ -41,7 +41,7 @@ using namespace ink_chain;
 namespace {
 
 int ch_mask() {
-    static const int m = getenv("GGML_SYCL_CHAIN") ? (int) strtol(getenv("GGML_SYCL_CHAIN"), nullptr, 0) : 0xffe7;  // 8 (projections) and 16 (controls) gain nothing
+    static const int m = getenv("GGML_SYCL_CHAIN") ? (int) strtol(getenv("GGML_SYCL_CHAIN"), nullptr, 0) : 0xfff7;  // 8 (projections) gains nothing
     return m;
 }
 int ch_debug() {
@@ -92,6 +92,7 @@ struct ch_plan {
     std::vector<int> pre;    // nodes run by their regular kernels right before the chain's kernel
     std::vector<ggml_sycl_ink_control> ctl;       // controls
     int              ctl_E = 0, ctl_R = 0;
+    ctl_par          ctlp;
     std::vector<ggml_sycl_q8_0_gemv_job> jobs;  // projections
     int              job_cols = 0;
     bool             fa_q8 = false;
@@ -1291,8 +1292,12 @@ struct ch_planner {
                 v.push_back(I);
             }
         }
-        if (v.size() < 2) {
+        static const int min_ctl = getenv("GGML_SYCL_CHAIN_CTL_MIN") ? atoi(getenv("GGML_SYCL_CHAIN_CTL_MIN")) : 1;
+        if ((int) v.size() < min_ctl) {
             return nope("control alone");
+        }
+        if (E != CT_E || R != CT_R) {
+            return nope("control size");
         }
         std::vector<const ggml_tensor *> chain, outs;
         for (const inst & I : v) {
@@ -1315,7 +1320,7 @@ struct ch_planner {
         P.ctl.resize(v.size());
         for (size_t k = 0; k < v.size(); ++k) {
             ggml_sycl_ink_control & C = P.ctl[k];
-            C.g    = (float *) scratch((size_t) R * 4 + 256);
+            C.g    = (float *) scratch((size_t) R * 8 + 256);
             C.out  = v[k].fm ? (float *) scratch((size_t) E * 4 + 256) : nullptr;
             C.eps  = f_param(v[k].t[5], 0);
             C.neps = v[k].n2 ? f_param(v[k].n2, 0) : 0.0f;
@@ -1334,6 +1339,16 @@ struct ch_planner {
                 }
             });
         }
+        ch_plan * pp = &P;
+        fill.push_back([pp]() {
+            ctl_par & T = pp->ctlp;
+            T.n         = (int) pp->ctl.size();
+            for (int k = 0; k < T.n; ++k) {
+                const ggml_sycl_ink_control & C = pp->ctl[k];
+                T.cur[k] = C.cur; T.msg[k] = C.msg; T.wd[k] = C.wd; T.wf[k] = C.wf; T.wg[k] = C.wg; T.nw[k] = C.nw;
+                T.part[k] = C.g; T.out[k] = C.out; T.dst[k] = C.dst; T.eps[k] = C.eps; T.neps[k] = C.neps;
+            }
+        });
         return true;
     }
 };
@@ -1422,7 +1437,22 @@ void run(ggml_backend_sycl_context & ctx, const ggml_cgraph * g, const ch_plan &
         return;
     }
     if (P.kind == 5) {
-        ggml_sycl_ink_control_multi(*q, P.ctl.data(), (int) P.ctl.size(), P.ctl_E, P.ctl_R);
+        static const int old = getenv("GGML_SYCL_CHAIN_CTL_OLD") ? atoi(getenv("GGML_SYCL_CHAIN_CTL_OLD")) : 0;
+        static const int nd  = getenv("GGML_SYCL_CHAIN_CTL_ND") ? atoi(getenv("GGML_SYCL_CHAIN_CTL_ND")) : 8;
+        if (old) {
+            ggml_sycl_ink_control_multi(*q, P.ctl.data(), (int) P.ctl.size(), P.ctl_E, P.ctl_R);
+            return;
+        }
+        const size_t n = (size_t) P.ctlp.n;
+        q->parallel_for(sycl::nd_range<1>(n * CT_R * CT_S, CT_S), ctl_down_kernel{ P.ctlp });
+        if (nd == 4) {
+            q->parallel_for(sycl::nd_range<1>(n * (CT_E / 4), 8), ctl_out_kernel<4>{ P.ctlp });
+        } else {
+            q->parallel_for(sycl::nd_range<1>(n * (CT_E / 8), 8), ctl_out_kernel<8>{ P.ctlp });
+        }
+        if (P.ctlp.nw[0] != nullptr) {
+            q->parallel_for(sycl::nd_range<1>(n * ctl_norm_kernel::NT, ctl_norm_kernel::NT), ctl_norm_kernel{ P.ctlp });
+        }
         return;
     }
     if (P.kind == 3) {
