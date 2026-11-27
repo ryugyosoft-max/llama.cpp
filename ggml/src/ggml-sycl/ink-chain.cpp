@@ -11,7 +11,8 @@
 // overwrites what the chain reads after it was made, reads or overwrites what the chain writes, or reads one of the
 // intermediates that are no longer computed.
 //
-// GGML_SYCL_CHAIN=mask (1 attention prep, 2 mix, 4 attention, 8 projections (off), 16 loop controls; 256 no state copy),
+// GGML_SYCL_CHAIN=mask (1 attention prep, 2 mix, 4 attention, 8 projections (off), 16 loop controls, 32 router (off);
+// 256 no state copy, 512 expert sum in the mix),
 // GGML_SYCL_CHAIN_DEBUG=1,
 // GGML_SYCL_CHAIN_CHECK=1 (direct mode
 // only, GGML_SYCL_ENABLE_GRAPH=0: every chain against the regular kernels of its nodes).
@@ -41,7 +42,7 @@ using namespace ink_chain;
 namespace {
 
 int ch_mask() {
-    static const int m = getenv("GGML_SYCL_CHAIN") ? (int) strtol(getenv("GGML_SYCL_CHAIN"), nullptr, 0) : 0xfff7;  // 8 (projections) gains nothing
+    static const int m = getenv("GGML_SYCL_CHAIN") ? (int) strtol(getenv("GGML_SYCL_CHAIN"), nullptr, 0) : 0xffd7;  // 8 (projections) and 32 (router: the fence + atomic of its last work-group alone cost 9 us) gain nothing
     return m;
 }
 int ch_debug() {
@@ -93,6 +94,7 @@ struct ch_plan {
     std::vector<ggml_sycl_ink_control> ctl;       // controls
     int              ctl_E = 0, ctl_R = 0;
     ctl_par          ctlp;
+    rt_par           rtp;
     std::vector<ggml_sycl_q8_0_gemv_job> jobs;  // projections
     int              job_cols = 0;
     bool             fa_q8 = false;
@@ -1270,6 +1272,74 @@ struct ch_planner {
         return true;
     }
 
+    // the MoE router at its SIGMOID s: MUL_MAT(W f32 [2304, 128], x) SIGMOID ADD(bias) ARGSORT GET_ROWS SUM_ROWS SCALE DIV SCALE
+    bool router(const ggml_tensor * s0, ch_plan & P) {
+        if (s0->op != GGML_OP_UNARY || ggml_get_unary_op(s0) != GGML_UNARY_OP_SIGMOID) {
+            return false;
+        }
+        const int i0 = idx(s0);
+        const ggml_tensor * n[8];
+        int                 k = 0;
+        for (int i = i0; i < g->n_nodes && k < 8; ++i) {
+            if (!is_view_or_noop(g->nodes[i]) && (g->nodes[i]->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                n[k++] = g->nodes[i];
+            }
+        }
+        if (k != 8 || n[1]->op != GGML_OP_ADD || n[2]->op != GGML_OP_ARGSORT || n[3]->op != GGML_OP_GET_ROWS || n[4]->op != GGML_OP_SUM_ROWS ||
+            n[5]->op != GGML_OP_SCALE || n[6]->op != GGML_OP_DIV || n[7]->op != GGML_OP_SCALE) {
+            return nope("router ops");
+        }
+        const ggml_tensor * lg   = n[0]->src[0];
+        const ggml_tensor * bias = n[1]->src[1];
+        const ggml_tensor * topk = n[3]->src[1];
+        if (n[1]->src[0] != n[0] || n[2]->src[0] != n[1] || topk->view_src != n[2] || topk->view_offs != 0 || n[3]->src[0]->view_src != n[0] ||
+            n[4]->src[0]->view_src != n[3] || n[5]->src[0] != n[4] || n[6]->src[0]->view_src != n[3] || n[6]->src[1] != n[5] ||
+            n[7]->src[0]->view_src != n[6]) {
+            return nope("router edges");
+        }
+        if (!node_is(lg, GGML_OP_MUL_MAT) || !cont_f32(lg) || lg->ne[0] != RT_E || lg->ne[1] != 1 || !leaf(lg->src[0]) ||
+            !cont_f32(lg->src[0]) || lg->src[0]->ne[0] != RT_K || lg->src[0]->ne[1] != RT_E || !cont_f32(lg->src[1]) ||
+            ggml_nelements(lg->src[1]) != RT_K || !leaf(bias) || !cont_f32(bias) || ggml_nelements(bias) != RT_E ||
+            ggml_get_op_params_i32(n[2], 0) != GGML_SORT_ORDER_DESC || topk->ne[0] != 8 || !cont_f32(n[7]) || ggml_nelements(n[7]) != 8 ||
+            f_param(n[5], 0) != 1.0f || f_param(n[7], 1) != 0.0f || n[2]->type != GGML_TYPE_I32) {
+            return nope("router shape");
+        }
+        std::vector<const ggml_tensor *> chain = { lg }, outs = { n[2], n[7] };
+        for (int j = 0; j < 8; ++j) {
+            chain.push_back(n[j]);
+        }
+        for (const ggml_tensor * t : { lg, n[0], n[1], n[3], n[4], n[5], n[6] }) {
+            if (used_outside(t, chain)) {
+                return nope("router used");
+            }
+        }
+        P.kind = 6;
+        P.nwg  = RT_WG;
+        if (!finish(chain, outs, P)) {
+            return false;
+        }
+        static uint32_t * counter = nullptr;
+        if (!counter) {
+            counter = sycl::malloc_device<uint32_t>(16, *S.upq);
+            S.upq->memset(counter, 0, 64).wait();
+        }
+        rt_par & T = P.rtp;
+        T.logits   = (float *) scratch(RT_E * 4 + 256);
+        T.counter  = counter;
+        T.eps      = f_param(n[5], 1);
+        T.wsc      = f_param(n[7], 0);
+        T.nu       = 8;
+        const ggml_tensor * W = lg->src[0], * x = lg->src[1], * ids = n[2], * wt = n[7];
+        fill.push_back([&T, W, x, bias, ids, wt]() {
+            T.W    = (const float *) W->data;
+            T.x    = (const float *) x->data;
+            T.bias = (const float *) bias->data;
+            T.ids  = (int32_t *) ids->data;
+            T.wts  = (float *) wt->data;
+        });
+        return true;
+    }
+
     // The loop controls that start at CONCAT node c0 and the ones after it in the same layer whose inputs exist by
     // then (the Q, K and V inputs of a looped layer), each with the norm that follows: three kernels for all.
     bool controls(const ggml_tensor * c0, ch_plan & P) {
@@ -1472,6 +1542,37 @@ void run(ggml_backend_sycl_context & ctx, const ggml_cgraph * g, const ch_plan &
     }
     if (P.kind == 4) {
         ggml_sycl_q8_0_gemv_multi(q, P.jobs.data(), (int) P.jobs.size(), P.job_cols);
+        return;
+    }
+    if (P.kind == 6) {
+        static const int rdbg = getenv("GGML_SYCL_RT_DBG") ? atoi(getenv("GGML_SYCL_RT_DBG")) : 0;
+        rt_par           rp   = P.rtp;
+        rp.dbg                = rdbg;
+        q->parallel_for(sycl::nd_range<1>((size_t) RT_WG * 8, 8), router_kernel{ rp });
+        static const bool dbg = getenv("GGML_SYCL_RT_DEBUG") != nullptr;
+        static int        nd  = 0;
+        if (dbg && nd++ < 3) {
+            const rt_par &     T = P.rtp;
+            std::vector<float> W(RT_K * RT_E), x(RT_K), lg(RT_E), wt(8), b(RT_E);
+            std::vector<int>   id(8);
+            uint32_t           cnt = 0;
+            q->wait();
+            q->memcpy(W.data(), T.W, W.size() * 4).wait();
+            q->memcpy(x.data(), T.x, x.size() * 4).wait();
+            q->memcpy(lg.data(), T.logits, lg.size() * 4).wait();
+            q->memcpy(b.data(), T.bias, b.size() * 4).wait();
+            q->memcpy(wt.data(), T.wts, 32).wait();
+            q->memcpy(id.data(), T.ids, 32).wait();
+            q->memcpy(&cnt, T.counter, 4).wait();
+            double worst = 0;
+            for (int r = 0; r < RT_E; ++r) {
+                double a = 0;
+                for (int k = 0; k < RT_K; ++k) a += (double) W[r * RT_K + k] * x[k];
+                worst = std::max(worst, std::fabs(a - lg[r]));
+            }
+            fprintf(stderr, "rt dbg: logits worst %g, counter %u, ids %d %d %d %d %d %d %d %d, w %g %g %g %g, eps %g wsc %g\n", worst, cnt, id[0], id[1],
+                    id[2], id[3], id[4], id[5], id[6], id[7], wt[0], wt[1], wt[2], wt[3], T.eps, T.wsc);
+        }
         return;
     }
     if (P.kind == 5) {
@@ -1690,6 +1791,8 @@ void check(ggml_backend_sycl_context & ctx, const ggml_cgraph * g, const ch_plan
                     }
                 }
             }
+        } else if (P.kind == 6 && out->op == GGML_OP_ARGSORT) {
+            cnt = memcmp(r.a.data(), r.b.data(), std::min<size_t>(r.nb, 4 * 8)) != 0;  // the router uses the first 8
         } else {
             cnt = memcmp(r.a.data(), r.b.data(), r.nb) != 0;
         }
@@ -1815,7 +1918,7 @@ void ggml_sycl_chain_prepare(ggml_backend_sycl_context & ctx, const ggml_cgraph 
         }
         // at a flash attention: what prepares it, then the attention itself
         const int kinds[2] = { n->op == GGML_OP_FLASH_ATTN_EXT ? 1 : n->op == GGML_OP_SOFT_MAX ? 2 : n->op == GGML_OP_MUL_MAT ? 4 :
-                               n->op == GGML_OP_CONCAT ? 5 : 0,
+                               n->op == GGML_OP_CONCAT ? 5 : n->op == GGML_OP_UNARY && ggml_get_unary_op(n) == GGML_UNARY_OP_SIGMOID ? 6 : 0,
                                n->op == GGML_OP_FLASH_ATTN_EXT ? 3 : 0 };
         for (int kind : kinds) {
             if (!kind || !(ch_mask() & (1 << (kind - 1)))) {
@@ -1828,7 +1931,7 @@ void ggml_sycl_chain_prepare(ggml_backend_sycl_context & ctx, const ggml_cgraph 
             S.plans.emplace_back();
             ch_plan & pl = S.plans.back();
             if (kind == 1 ? P.attn_prep(n, pl) : kind == 2 ? P.mix(n, pl) : kind == 3 ? P.attn(n, pl) : kind == 4 ? P.projections(n, pl) :
-                                                                                                                       P.controls(n, pl)) {
+                                                                                                          kind == 6 ? P.router(n, pl) : P.controls(n, pl)) {
                 for (int k : pl.nodes) {
                     S.role[k]  = -2;
                     S.owner[k] = (int) S.plans.size() - 1;
@@ -1904,8 +2007,8 @@ void ggml_sycl_chain_prepare(ggml_backend_sycl_context & ctx, const ggml_cgraph 
     if (ch_debug()) {
         static int printed = 0;
         if (printed++ < 4) {
-            fprintf(stderr, "ink-chain: %zu chains (attention prep %d, mix %d, attention %d, projections %d, controls %d) in %d nodes, %d outputs moved, %d state copies dropped\n",
-                    S.plans.size(), n_kind[1], n_kind[2], n_kind[3], n_kind[4], n_kind[5], g->n_nodes, S.n_reloc, n_elided);
+            fprintf(stderr, "ink-chain: %zu chains (attention prep %d, mix %d, attention %d, projections %d, controls %d, router %d) in %d nodes, %d outputs moved, %d state copies dropped\n",
+                    S.plans.size(), n_kind[1], n_kind[2], n_kind[3], n_kind[4], n_kind[5], n_kind[6], g->n_nodes, S.n_reloc, n_elided);
             for (auto & w : P.why) {
                 fprintf(stderr, "ink-chain:   no match: %-28s %d\n", w.first.c_str(), w.second);
             }
@@ -1937,10 +2040,10 @@ int ggml_sycl_chain_role(const ggml_cgraph * g, int i) {
 }
 
 const char * ggml_sycl_chain_label(int i) {
-    static const char * names[] = { "CHAIN", "CHAIN attention prep", "CHAIN mix", "CHAIN attention", "CHAIN projections", "CHAIN controls" };
+    static const char * names[] = { "CHAIN", "CHAIN attention prep", "CHAIN mix", "CHAIN attention", "CHAIN projections", "CHAIN controls", "CHAIN router" };
     const ch_state &    S       = g_ch;
     const int           k       = S.plans[S.role[i]].kind;
-    return k == 2 && S.plans[S.role[i]].mixp.nq > 1 ? "CHAIN mix (queries)" : names[k >= 0 && k <= 5 ? k : 0];
+    return k == 2 && S.plans[S.role[i]].mixp.nq > 1 ? "CHAIN mix (queries)" : names[k >= 0 && k <= 6 ? k : 0];
 }
 
 void ggml_sycl_chain_run(ggml_backend_sycl_context & ctx, const ggml_cgraph * g, int i,

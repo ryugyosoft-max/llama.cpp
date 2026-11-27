@@ -1201,6 +1201,106 @@ struct ctl_norm_kernel {
     auto get(syclexp::properties_tag) const { return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
 };
 
+// ---- MoE router: logits = W x (f32 [K, 128]), then sigmoid, + bias, top-n, weights p / (sum p + eps) * wsc ----------
+// 32 work-groups of 8 threads, 4 rows each; the last work-group to finish (an atomic count) picks the experts.
+constexpr int RT_K = 2304, RT_E = 128, RT_ROWS = 4, RT_WG = RT_E / RT_ROWS, RT_L = RT_K / 8;
+struct rt_par {
+    const float * W = nullptr, * x = nullptr, * bias = nullptr;
+    float *       logits = nullptr;   // [128] scratch
+    uint32_t *    counter = nullptr;  // 0 between kernels
+    int32_t *     ids = nullptr;      // [nu]
+    float *       wts = nullptr;      // [nu]
+    float         eps = 0.0f, wsc = 1.0f;
+    int32_t       nu = 8;
+    int32_t       dbg = 0;  // GGML_SYCL_RT_DBG: 1 no top-k, 2 no count either
+};
+struct router_kernel {
+    rt_par R;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        using namespace esimd;
+        slm_init<256>();
+        const int     wg = (int) it.get_group(0);
+        const int     t  = (int) it.get_local_id(0);
+        const float * xp = R.x + t * RT_L;
+        const float * wp = R.W + (wg * RT_ROWS) * RT_K + t * RT_L;
+        simd<float, 64> X[4], A[RT_ROWS];
+        simd<float, 32> X4 = block_load<float, 32>(xp + 256, lp), W4[RT_ROWS];
+        simd<float, 64> Wv[RT_ROWS][4];
+#pragma unroll
+        for (int r = 0; r < RT_ROWS; ++r) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                Wv[r][i] = block_load<float, 64>(wp + r * RT_K + 64 * i, lp);
+            }
+            W4[r] = block_load<float, 32>(wp + r * RT_K + 256, lp);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            X[i] = block_load<float, 64>(xp + 64 * i, lp);
+        }
+#pragma unroll
+        for (int r = 0; r < RT_ROWS; ++r) {
+            A[r] = (X[0] * Wv[r][0] + X[1] * Wv[r][1]) + (X[2] * Wv[r][2] + X[3] * Wv[r][3]);
+            A[r].template select<32, 1>(0) += X4 * W4[r];
+        }
+        const simd<float, RT_ROWS> o = ct_sums<RT_ROWS>(A);
+        slm_block_store<float, RT_ROWS>(16 * t, o);
+        barrier();
+        if (t != 0) {
+            return;
+        }
+        // [t][4] for 8 threads, 4 floats 16 bytes apart: row r is element r of each
+        simd<float, 32> q  = slm_block_load<float, 32>(0);
+        simd<float, 4>  lg = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            lg += q.template select<4, 1>(4 * k);
+        }
+        block_store<float, 4>(R.logits + wg * RT_ROWS, lg, sp);
+        if (R.dbg & 2) {
+            return;
+        }
+        fence<memory_kind::global, fence_flush_op::none, fence_scope::gpu>();
+        const simd<uint32_t, 1> old = atomic_update<atomic_op::inc, uint32_t, 1>(R.counter, simd<uint32_t, 1>(0u), simd_mask<1>(1));
+        if (old[0] != (uint32_t) (RT_WG - 1)) {
+            return;
+        }
+        // the last work-group: every row is there
+        fence<memory_kind::global, fence_flush_op::none, fence_scope::gpu>();
+        block_store<uint32_t, 1>(R.counter, simd<uint32_t, 1>(0u), sp);
+        if (R.dbg & 1) {
+            return;
+        }
+        simd<float, 128> l, b;
+        l.template select<64, 1>(0)  = block_load<float, 64>(R.logits, lp);
+        l.template select<64, 1>(64) = block_load<float, 64>(R.logits + 64, lp);
+        b.template select<64, 1>(0)  = block_load<float, 64>(R.bias, lp);
+        b.template select<64, 1>(64) = block_load<float, 64>(R.bias + 64, lp);
+        simd<float, 128> p = 1.0f / (1.0f + esimd::exp(-l));
+        simd<float, 128> sb = p + b;
+        const simd<int, 128> ix(0, 1);
+        simd<int32_t, 16> sel = 0;
+        simd<float, 16>   pv  = 0.0f;
+        float             sum = 0.0f;
+        for (int r = 0; r < R.nu; ++r) {
+            const float      m  = hmax<float>(sb);
+            simd<int, 128>   ci = 1 << 30;
+            ci.merge(ix, sb == m);
+            const int        e  = hmin<int>(ci);
+            const float      pe = p[e];
+            sb[e]               = -INFINITY;
+            sel[r]              = e;
+            pv[r]               = pe;
+            sum += pe;
+        }
+        simd<float, 16> w = pv * (R.wsc / (sum + R.eps));
+        block_store<int32_t, 8>(R.ids, sel.template select<8, 1>(0), sp);
+        block_store<float, 8>(R.wts, w.template select<8, 1>(0), sp);
+    }
+    auto get(syclexp::properties_tag) const { return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
+};
+
 #undef CH_STAMP
 
 }  // namespace ink_chain
