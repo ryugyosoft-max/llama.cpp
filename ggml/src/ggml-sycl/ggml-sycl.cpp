@@ -5829,6 +5829,26 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         if (ggml_sycl_mul_mat_id_mmvq_fused(ctx, src0, src1, ids, dst)) {
             return;
         }
+    } else if (ne12 <= 8 && ids->ne[1] == ne12 && !getenv("GGML_SYCL_MMID_NO_SPLIT")) {
+        // [a770] a few tokens (speculative verification): the one-token mat-vec per token. The grouped GEMM below
+        // dequantizes every selected expert for a handful of columns (IQ2_S, 4 tokens: 920 us vs 4 x 75)
+        ggml_tensor s1 = *src1, id1 = *ids, d1 = *dst;
+        s1.ne[2] = 1; id1.ne[1] = 1; d1.ne[2] = 1;
+        s1.ne[3] = 1; id1.ne[2] = 1; d1.ne[3] = 1;
+        d1.src[1] = &s1; d1.src[2] = &id1;
+        if (ggml_sycl_mul_mat_id_should_use_mmvq(&d1) && ggml_is_contiguous(src1) && nb2 == nb1 * ne1) {
+            bool ok = true;
+            for (int64_t t = 0; t < ne12 && ok; ++t) {
+                s1.data  = (char *) src1->data + t * src1->nb[2];
+                id1.data = (char *) ids->data + t * ids->nb[1];
+                d1.data  = (char *) dst->data + t * nb2;
+                ok       = ggml_sycl_mul_mat_id_mmvq_fused(ctx, src0, &s1, &id1, &d1);
+            }
+            if (ok) {
+                return;
+            }
+            GGML_ABORT("mmvq split failed after the first token");
+        }
     }
     GGML_ASSERT(!ggml_sycl_mul_mat_id_should_use_mmvq(dst));
 

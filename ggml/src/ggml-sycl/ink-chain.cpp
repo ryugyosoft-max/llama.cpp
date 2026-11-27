@@ -58,6 +58,11 @@ struct ch_range {
     const char * lo = nullptr, * hi = nullptr;
 };
 ch_range rng(const ggml_tensor * t) {
+    if (t->op == GGML_OP_SET_ROWS && t->type == GGML_TYPE_F32 && t->ne[0] == 3 && t->ne[1] > 1 && t->nb[2] == 12 && t->ne[3] == 1 &&
+        t->nb[1] > (size_t) (12 * t->ne[2])) {
+        // a conv state store into rollback slots [3, K, C]: a one-token chain writes slot 0, the plain state
+        return { (const char *) t->data, (const char *) t->data + 12 * t->ne[2] };
+    }
     return { (const char *) t->data, (const char *) t->data + ggml_nbytes(t) };
 }
 bool overlap(const ch_range & a, const ch_range & b) {
@@ -353,8 +358,44 @@ struct ch_planner {
                 break;
             }
         }
-        if (!c.cpy || c.cpy->src[0]->ne[0] != 3 || c.cpy->src[0]->ne[1] != C || c.cpy->src[0]->nb[0] != 4 || c.cpy->src[0]->nb[1] != 16 ||
-            (const char *) c.cpy->src[0]->data != (const char *) cc->data + 4 || !cont_f32(c.cpy) || ggml_nelements(c.cpy) != 3 * C) {
+        bool rollback = false;
+        if (!c.cpy) {
+            // with rollback slots (speculative decoding): SET_ROWS(slots [3, K, C, 1], windows [3, 1, C, 1], slot order) with
+            // one token: the one window is the plain state, written to slot 0 (slot order = K - 1 - arange(K) at K - 1)
+            for (int k = idx(cc) + 1; k < g->n_nodes && k < idx(cc) + 8; ++k) {
+                const ggml_tensor * n = g->nodes[k];
+                if (n->op == GGML_OP_SET_ROWS && root(n->src[0]) == cc && idx(n) >= 0) {
+                    const ggml_tensor * w  = n->src[0];
+                    const ggml_tensor * so = n->src[1];
+                    const ggml_tensor * ca = root(so);
+                    const ggml_tensor * sb = ca && ca->op == GGML_OP_CPY ? root(ca->src[0]) : nullptr;
+                    const ggml_tensor * ar = sb && sb->op == GGML_OP_SCALE ? root(sb->src[0]) : nullptr;
+                    if (ch_debug() >= 3) {
+                        fprintf(stderr, "ink-chain:   rollback store: w [%lld,%lld,%lld,%lld] nb %zu,%zu off %td n nb2 %zu so %d ca %s sb %s ar %s offs %zu users %zu %zu %zu idx %d %d %d\n",
+                                (long long) w->ne[0], (long long) w->ne[1], (long long) w->ne[2], (long long) w->ne[3], w->nb[0], w->nb[2],
+                                (const char *) w->data - (const char *) cc->data, n->nb[2], so->type == GGML_TYPE_I32, ca ? ggml_op_desc(ca) : "-",
+                                sb ? ggml_op_desc(sb) : "-", ar ? ggml_op_desc(ar) : "-", so->view_offs, ca ? users_of(ca).size() : 0,
+                                sb ? users_of(sb).size() : 0, ar ? users_of(ar).size() : 0, ca ? idx(ca) : -9, sb ? idx(sb) : -9, ar ? idx(ar) : -9);
+                    }
+                    if (w->type == GGML_TYPE_F32 && w->ne[0] == 3 && w->ne[1] == 1 && w->ne[2] == C && w->ne[3] == 1 && w->nb[0] == 4 &&
+                        w->nb[2] == 16 && (const char *) w->data == (const char *) cc->data + 4 && n->type == GGML_TYPE_F32 && n->ne[0] == 3 &&
+                        n->ne[2] == C && n->nb[0] == 4 && n->nb[2] == 12 && so->type == GGML_TYPE_I32 && ggml_nelements(so) == 1 && ar &&
+                        ar->op == GGML_OP_ARANGE && ca->type == GGML_TYPE_I32 && f_param(ar, 0) == 0.0f && f_param(ar, 2) == 1.0f &&
+                        f_param(sb, 0) == -1.0f && f_param(sb, 1) == (float) (ar->ne[0] - 1) && so->view_src == ca &&
+                        so->view_offs == (size_t) (4 * (ar->ne[0] - 1)) && idx(ca) >= 0 && idx(sb) >= 0 && idx(ar) >= 0 &&
+                        users_of(ca).size() <= 2 && users_of(ca).back() == k && users_of(sb).size() == 1 && users_of(ar).size() == 1) {
+                        c.cpy = n;
+                        chain.push_back(ca);
+                        chain.push_back(sb);
+                        chain.push_back(ar);
+                    }
+                    break;
+                }
+            }
+            rollback = c.cpy != nullptr;
+        }
+        if (!rollback && (!c.cpy || c.cpy->src[0]->ne[0] != 3 || c.cpy->src[0]->ne[1] != C || c.cpy->src[0]->nb[0] != 4 || c.cpy->src[0]->nb[1] != 16 ||
+            (const char *) c.cpy->src[0]->data != (const char *) cc->data + 4 || !cont_f32(c.cpy) || ggml_nelements(c.cpy) != 3 * C)) {
             return nope("conv cpy");
         }
         chain.push_back(sc);
@@ -1662,7 +1703,10 @@ void check(ggml_backend_sycl_context & ctx, const ggml_cgraph * g, const ch_plan
         r.t    = g->nodes[o];
         r.base = (char *) r.t->data;
         r.nb   = ggml_nbytes(r.t);
-        if (r.t->op == GGML_OP_SET_ROWS) {
+        if (r.t->op == GGML_OP_SET_ROWS && r.t->src[1]->type == GGML_TYPE_I32) {
+            const ch_range rr = rng(r.t);  // a conv state store into rollback slots: slot 0
+            r.nb              = rr.hi - rr.lo;
+        } else if (r.t->op == GGML_OP_SET_ROWS) {
             int64_t row = 0;
             q->memcpy(&row, r.t->src[1]->data, sizeof(row)).wait();
             r.base += row * r.t->nb[1];
