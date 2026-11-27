@@ -331,6 +331,58 @@ static int ink_fuse_scale_situ(ggml_backend_sycl_context & ctx, ggml_cgraph * g,
     }
     const float ib = ink_scale_of(n[0]), b = ink_scale_of(n[2]), il = ink_scale_of(n[5]), l = ink_scale_of(n[7]);
 
+    {   // the next node an NVFP4 expert mat-vec of the result alone: it computes the SITU itself (GGML_SYCL_INK_FUSE bit 4096)
+        int ix2[13];
+        if ((ink_mask() & 4096) && ink_collect(g, i, 13, ix2) == 13 && ggml_node_get_use_count(g, ix[11]) == 1 &&
+            !(n[8]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            const ggml_tensor * mm2 = g->nodes[ix2[12]];
+            if (mm2->op == GGML_OP_MUL_MAT_ID && mm2->src[1] == n[8] && mm2->src[0]->type == GGML_TYPE_NVFP4 &&
+                mm2->src[0]->ne[0] == gate->ne[0] && (gate->ne[0] == 1152 || gate->ne[0] == 2304) && gate->ne[2] <= 8 &&
+                !ink_overlap(mm2, E.ids) && !ink_overlap(mm2, E.scale) && !ink_overlap(n[8], E.mm) && mm2->src[2] == E.ids &&
+                ggml_is_contiguous(mm2) && !(mm2->flags & GGML_TENSOR_FLAG_OUTPUT) && !mm2->view_src) {
+                if (ink_overlap(mm2, E.mm)) {
+                    // the allocator put the mat-vec's result over the gate_up output it now reads: the result (and
+                    // its views) to a buffer of its own until the end of the graph compute (the buffers stay: a
+                    // recorded SYCL graph keeps the pointers)
+                    static std::vector<std::pair<char *, size_t>> bufs;
+                    const size_t k = g_ink_situ.n_moved++;
+                    if (bufs.size() <= k) {
+                        bufs.resize(k + 1, { nullptr, 0 });
+                    }
+                    if (bufs[k].second < ggml_nbytes(mm2)) {
+                        if (bufs[k].first) {
+                            return -1;  // grown: an older recorded graph may still use it, run unfused
+                        }
+                        bufs[k] = { (char *) sycl::malloc_device(ggml_nbytes(mm2) + 256, *ctx.stream()), ggml_nbytes(mm2) + 256 };
+                    }
+                    char * const    old   = (char *) mm2->data;
+                    const ptrdiff_t delta = bufs[k].first - old;
+                    for (int q = ix2[12]; q < g->n_nodes; ++q) {
+                        ggml_tensor * t = g->nodes[q];
+                        if (t->view_src == mm2) {
+                            g_ink_situ.undo.push_back({ t, t->data });
+                            t->data = (char *) t->data + delta;
+                        }
+                    }
+                    g_ink_situ.undo.push_back({ (ggml_tensor *) mm2, mm2->data });
+                    ((ggml_tensor *) mm2)->data = bufs[k].first;
+                }
+                ggml_sycl_ink_situ & P = g_ink_situ;
+                P.active = true;
+                P.out    = n[8];
+                P.gate   = (const float *) E.mm->data + ((const char *) gate->data - (const char *) E.mul->data) / 4;
+                P.up     = (const float *) E.mm->data + ((const char *) up->data - (const char *) E.mul->data) / 4;
+                P.s1 = gate->nb[1] / 4; P.s2 = gate->nb[2] / 4;
+                P.scale = (const float *) E.scale->data;
+                P.ids   = (const char *) E.ids->data;
+                P.in0 = E.ids->nb[0]; P.in1 = E.ids->nb[1];
+                P.ib = ib; P.b = b; P.il = il; P.l = l;
+                P.ne0 = gate->ne[0]; P.ne1 = gate->ne[1]; P.ne2 = gate->ne[2];
+                return ix[11];
+            }
+        }
+    }
+
     ink_out         o(ctx, n[8], { E.mm, E.scale, E.ids });
     const float *   sp  = (const float *) E.scale->data;
     const char *    ip  = (const char *) E.ids->data;
@@ -354,6 +406,44 @@ static int ink_fuse_scale_situ(ggml_backend_sycl_context & ctx, ggml_cgraph * g,
     });
     o.finish(ctx);
     return ix[11];
+}
+
+ggml_sycl_ink_situ g_ink_situ;
+
+void ggml_sycl_ink_situ_end() {
+    ggml_sycl_ink_situ & P = g_ink_situ;
+    for (auto it = P.undo.rbegin(); it != P.undo.rend(); ++it) {
+        it->first->data = it->second;
+    }
+    P.undo.clear();
+    P.n_moved = 0;
+}
+
+void ggml_sycl_ink_situ_flush(ggml_backend_sycl_context & ctx) {
+    ggml_sycl_ink_situ & P = g_ink_situ;
+    if (!P.active) {
+        return;
+    }
+    P.active = false;
+    const float * sp = P.scale;
+    const char *  ip = P.ids;
+    const float * gp = P.gate, * up_ = P.up;
+    float *       dp = (float *) P.out->data;  // the inputs do not overlap it: the gate_up output is not the mat-vec's
+    const int64_t ne0 = P.ne0, ne1 = P.ne1, ne2 = P.ne2, s1 = P.s1, s2 = P.s2, in0 = P.in0, in1 = P.in1;
+    const float   ib = P.ib, b = P.b, il = P.il, l = P.l;
+    GGML_ASSERT(!((const char *) dp < (const char *) (gp + s2 * ne2) && (const char *) gp < (const char *) (dp + ne0 * ne1 * ne2)));
+    ctx.stream()->parallel_for(sycl::range<1>(ne0 * ne1 * ne2), ink_grf256(), [=](sycl::id<1> id) {
+        const int64_t e  = id[0];
+        const int64_t i0 = (int) e % (int) ne0;
+        const int64_t r  = (int) e / (int) ne0;
+        const int64_t i1 = (int) r % (int) ne1;
+        const int64_t i2 = (int) r / (int) ne1;
+        const float   sc = sp[*(const int32_t *) (ip + i1 * in0 + i2 * in1)];
+        const float   x  = gp[i0 + i1 * s1 + i2 * s2] * sc;
+        const float   y  = up_[i0 + i1 * s1 + i2 * s2] * sc;
+        const float   sg = 1.0f / (1.0f + sycl::native::exp(-x));
+        dp[e]            = (b * sycl::tanh(x * ib)) * sg * (l * sycl::tanh(y * il));
+    });
 }
 
 // ---------------------------------------------------------------------------------------------------------------

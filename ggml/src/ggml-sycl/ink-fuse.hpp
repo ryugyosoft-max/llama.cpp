@@ -26,3 +26,24 @@ struct ggml_sycl_ink_control {
 // norm of the gate, the result }
 bool ggml_sycl_ink_control_match(const ggml_cgraph * g, int i, int * idx, const ggml_tensor ** t);
 void ggml_sycl_ink_control_multi(sycl::queue & q, const ggml_sycl_ink_control * c, int n, int E, int R);
+
+// [a770] expert scale + SITU left to the next expert mat-vec (the NVFP4 down projection computes it while it loads
+// x): what the fused kernel would compute, or active = false. The mat-vec either takes it (sets active = false) or
+// calls ggml_sycl_ink_situ_flush first, which runs the kernel into out.
+struct ggml_sycl_ink_situ {
+    bool                active = false;
+    const ggml_tensor * out    = nullptr;  // the SITU result the mat-vec reads as src1 [ne0, ne1, ne2]
+    const float *       gate = nullptr, * up = nullptr;  // [ne0] per (slot, token), strides s1 / s2 floats
+    int64_t             s1 = 0, s2 = 0;
+    const float *       scale = nullptr;  // [n_expert]
+    const char *        ids   = nullptr;
+    int64_t             in0 = 0, in1 = 0;
+    float               ib = 0, b = 0, il = 0, l = 0;  // beta*tanh(g*ib)... : b * tanh(g * ib) * sigmoid(g) * l * tanh(u * il)
+    int64_t             ne0 = 0, ne1 = 0, ne2 = 0;
+    // mat-vec results moved off the gate_up output (restored by ggml_sycl_ink_situ_end at the end of the compute)
+    std::vector<std::pair<ggml_tensor *, void *>> undo;
+    size_t                                        n_moved = 0;
+};
+extern ggml_sycl_ink_situ g_ink_situ;
+void ggml_sycl_ink_situ_flush(ggml_backend_sycl_context & ctx);
+void ggml_sycl_ink_situ_end();

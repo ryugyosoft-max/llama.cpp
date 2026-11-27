@@ -6932,7 +6932,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     ggml_sycl_vm_prepare(*sycl_ctx, cgraph);  // [a770] decode megakernel stretches
     ggml_sycl_chain_prepare(*sycl_ctx, cgraph, ggml_sycl_vm_active());  // [a770] decode chain kernels
     struct chain_done {
-        ~chain_done() { ggml_sycl_chain_finish(); }
+        ~chain_done() { ggml_sycl_chain_finish(); ggml_sycl_ink_situ_end(); }
     } chain_done_guard;
     // a fusion that starts at another node must not swallow a node of a chain
     auto chain_guard = [&](int from, int to) {
@@ -6949,6 +6949,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
+        }
+        if (g_ink_situ.active && !(node->op == GGML_OP_MUL_MAT_ID && node->src[1] == g_ink_situ.out)) {
+            ggml_sycl_ink_situ_flush(*sycl_ctx);  // [a770] a deferred SITU whose mat-vec is not next
         }
         if (const int chain_role = ggml_sycl_chain_role(cgraph, i)) {
             // [a770] a node of a chain kernel: the chain runs at its last node
@@ -7185,6 +7188,8 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         }
         GGML_ASSERT(ok);
     }
+    ggml_sycl_ink_situ_flush(*sycl_ctx);
+    ggml_sycl_ink_situ_end();
     if (tl_on) {
         g_tl.stamp(*sycl_ctx->stream(), "END");
         g_tl.collect(*sycl_ctx->stream());

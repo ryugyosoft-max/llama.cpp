@@ -10,6 +10,7 @@
 
 #include "nvfp4-mmvq.hpp"
 #include "common.hpp"
+#include "ink-fuse.hpp"
 
 #include <cmath>
 #include <vector>
@@ -48,6 +49,11 @@ struct nv_params {
     int64_t         d_e, d_t; // dst stride per slot and per token
     int64_t         ids_e, ids_t;
     int             n_slots;  // ids per token
+    // the expert scale + SITU of the gate_up output instead of x (nv_pipe_kernel only, see ggml_sycl_ink_situ)
+    int             situ = 0;
+    const float *   sg_gate = nullptr, * sg_up = nullptr, * sg_scale = nullptr;
+    int             sg_s1 = 0, sg_s2 = 0;
+    float           sg_ib = 0, sg_b = 0, sg_il = 0, sg_l = 0;
     int             dbg = 0;  // GGML_SYCL_NVFP4_DBG: timing ablations (1 no arithmetic, 2 no weight loads, 4 no x loads)
 };
 
@@ -280,7 +286,7 @@ template <int NBLK, int R> struct nv_esimd_kernel {
 // device waits for memory at the same time and then they all compute (60 us = 11 start + 25 memory + 25 arithmetic,
 // measured with GGML_SYCL_NVFP4_DBG). Here a thread holds the 36 dwords of the current pass of its R rows and the
 // loads of the next pass are issued before the current one is computed: the memory works while the EUs compute.
-template <int NBLK, int R, int GRF = 256> struct nv_pipe_kernel {
+template <int NBLK, int R, int GRF = 256, bool SITU = false> struct nv_pipe_kernel {
     nv_params p;
     int       nch;  // passes (as a run-time value: the loop must stay a loop)
 
@@ -312,15 +318,36 @@ template <int NBLK, int R, int GRF = 256> struct nv_pipe_kernel {
         const int row0 = (wg * 8 + tid) * R;
         const simd<int32_t, 1> exv = gather<int32_t, 1>((const int32_t *) (p.ids + tk * p.ids_t + e * p.ids_e), simd<uint32_t, 1>(0u));
         const float *          x   = (const float *) (p.x + tk * p.x_t + e * p.x_e);
+        const int              exs = exv[0] < 0 ? 0 : exv[0];
         // the passes tid and tid + 8 of x, transposed, into SLM
 #pragma unroll
         for (int u = 0; u < (NCH + 7) / 8; ++u) {
             const int c = tid + 8 * u;
             if (c < NCH) {
                 simd<float, 256> v = 0.0f;
+                if constexpr (SITU) {
+                    const float * gp = p.sg_gate + e * p.sg_s1 + tk * p.sg_s2 + 256 * c;
+                    const float * up = p.sg_up + e * p.sg_s1 + tk * p.sg_s2 + 256 * c;
+                    const float   sc = gather<float, 1>(p.sg_scale + exs, simd<uint32_t, 1>(0u))[0];
+                    simd<float, 64> G[4], U[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        G[i] = block_load<float, 64>(gp + 64 * i, simd_mask<1>(4 * c + i < NBLK), simd<float, 64>(0.0f), nv_lp);
+                        U[i] = block_load<float, 64>(up + 64 * i, simd_mask<1>(4 * c + i < NBLK), simd<float, 64>(0.0f), nv_lp);
+                    }
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const simd<float, 64> gx = G[i] * sc, ux = U[i] * sc;
+                        const simd<float, 64> t1 = 1.0f - 2.0f / (esimd::exp(gx * (2.0f * p.sg_ib)) + 1.0f);
+                        const simd<float, 64> t2 = 1.0f - 2.0f / (esimd::exp(ux * (2.0f * p.sg_il)) + 1.0f);
+                        const simd<float, 64> sg = 1.0f / (1.0f + esimd::exp(-gx));
+                        v.template select<64, 1>(64 * i) = (t1 * p.sg_b) * sg * (t2 * p.sg_l);
+                    }
+                } else {
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     v.template select<64, 1>(64 * i) = block_load<float, 64>(x + 256 * c + 64 * i, simd_mask<1>(4 * c + i < NBLK), simd<float, 64>(0.0f), nv_lp);
+                }
                 }
                 auto uv = v.template bit_cast_view<uint64_t>();
 #pragma unroll
@@ -427,7 +454,7 @@ template <int NBLK, int R, int GRF = 256> struct nv_pipe_kernel {
 
 }  // namespace
 
-bool ggml_sycl_nvfp4_mmvq_id(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+static bool nvfp4_mmvq_id_impl(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     static const bool off = getenv("GGML_SYCL_NVFP4_MMVQ") && atoi(getenv("GGML_SYCL_NVFP4_MMVQ")) == 0;
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -475,8 +502,30 @@ bool ggml_sycl_nvfp4_mmvq_id(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
             ids->nb[0] % 4 == 0 && ids->nb[1] % 4 == 0 && p.N * p.w_r < ((int64_t) 1 << 31) && (R == 2 || R == 4 || R == 8 || (R == 1 && pipe == 2 && p.K == 1152)) &&
             (pipe == 1 || R <= (p.K == 1152 ? 4 : 2))) {
             const sycl::nd_range<2> nr(sycl::range<2>(n_slots, (size_t) (p.N / R)), sycl::range<2>(1, 8));
+            ggml_sycl_ink_situ & SI = g_ink_situ;
+            if (SI.active && SI.out == src1 && pipe == 2 && R == 2 && SI.ne0 == p.K && SI.s1 < (1 << 30) && SI.s2 < (1 << 30)) {
+                p.situ     = 1;
+                p.sg_gate  = SI.gate;
+                p.sg_up    = SI.up;
+                p.sg_scale = SI.scale;
+                p.sg_s1    = (int) SI.s1;
+                p.sg_s2    = (int) SI.s2;
+                p.sg_ib = SI.ib; p.sg_b = SI.b; p.sg_il = SI.il; p.sg_l = SI.l;
+                SI.active  = false;
+                if (mode == 2) {
+                    SI.active = true;  // the check below needs src1 too: flushed after the fused launch
+                }
+            } else {
+                ggml_sycl_ink_situ_flush(ctx);
+            }
             auto launch = [&](const nv_params & q) {
                 const int n18 = (q.dbg & 1) ? 0 : 5, n36 = (q.dbg & 1) ? 0 : 9;
+                if (pipe == 2 && q.situ) {
+                    if (q.K == 1152) {
+                        return ctx.stream()->parallel_for(nr, nv_pipe_kernel<18, 2, 128, true>{ q, n18 });
+                    }
+                    return ctx.stream()->parallel_for(nr, nv_pipe_kernel<36, 2, 128, true>{ q, n36 });
+                }
                 if (pipe == 2) {  // 128 registers: twice the threads per EU
                     if (q.K == 1152) {
                         if (R == 1) {
@@ -514,6 +563,10 @@ bool ggml_sycl_nvfp4_mmvq_id(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
             nv_params                  q = p;
             q.dst                        = tmp.get();
             launch(q).wait();
+            if (p.situ) {
+                ggml_sycl_ink_situ_flush(ctx);
+                p.situ = 0;
+            }
             ctx.stream()->memcpy(a.data(), tmp.get(), nb).wait();
             const int64_t n_wg2 = (p.N + NV_W * NV_R - 1) / (NV_W * NV_R);
             ctx.stream()->parallel_for(sycl::nd_range<2>(sycl::range<2>(n_slots, n_wg2 * NV_W * NV_SG), sycl::range<2>(1, NV_W * NV_SG)),
@@ -542,6 +595,7 @@ bool ggml_sycl_nvfp4_mmvq_id(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
             return true;
         }
     }
+    ggml_sycl_ink_situ_flush(ctx);  // this kernel reads x
     const int64_t n_wg    = (p.N + NV_W * NV_R - 1) / (NV_W * NV_R);
     ctx.stream()->parallel_for(
         sycl::nd_range<2>(sycl::range<2>(n_slots, n_wg * NV_W * NV_SG), sycl::range<2>(1, NV_W * NV_SG)),
@@ -555,6 +609,14 @@ bool ggml_sycl_nvfp4_mmvq_id(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
             }
         });
     return true;
+}
+
+bool ggml_sycl_nvfp4_mmvq_id(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    const bool done = nvfp4_mmvq_id_impl(ctx, dst);
+    if (!done || g_ink_situ.out == dst->src[1]) {
+        ggml_sycl_ink_situ_flush(ctx);  // another kernel reads src1 (or a path above did not take the SITU)
+    }
+    return done;
 }
 
 // [a770] f32 weights x a few f32 columns (Inkling 2 loop controls: 4608x64 and 64x2304 per control, 96 per token).
