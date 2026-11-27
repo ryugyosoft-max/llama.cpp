@@ -273,6 +273,9 @@ static ggml_sycl_device_info ggml_sycl_init() {
 #endif
 
         info.max_work_group_sizes[i] = prop.get_max_work_group_size();
+        if (const char * mw = getenv("GGML_SYCL_MAX_WG")) {  // [a770] e.g. 512 when every kernel is built for 256 registers
+            info.max_work_group_sizes[i] = std::min<size_t>(info.max_work_group_sizes[i], (size_t) atoi(mw));
+        }
         info.devices[i].max_wg_per_cu = info.max_work_group_sizes[i] / prop.get_max_compute_units();
         info.devices[i].hw_info = get_device_hw_info(&device);
 

@@ -10,6 +10,12 @@
 #include "ggml-impl.h"
 
 #include <cmath>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+
+// [a770] kernel properties: built for 256 registers, like the chain kernels next to it
+static auto ink_grf256() {
+    return sycl::ext::oneapi::experimental::properties{ sycl::ext::intel::experimental::grf_size<256> };
+}
 
 static bool ink_is_view(const ggml_tensor * t) {
     return ggml_is_empty(t) || t->op == GGML_OP_RESHAPE || t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_VIEW ||
@@ -410,7 +416,8 @@ static int ink_fuse_scale_sum(ggml_backend_sycl_context & ctx, ggml_cgraph * g, 
     const int64_t ne0 = down->ne[0], nt = down->ne[2];
     const int64_t in0 = E.ids->nb[0], in1 = E.ids->nb[1];
     const int     n_u = (int) nu;
-    ctx.stream()->parallel_for(sycl::range<1>(ne0 * nt), [=](sycl::id<1> id) {
+    // between two kernels built for 256 registers (the expert mat-vec and the mix chain): the same mode, a change costs ~2 us
+    ctx.stream()->parallel_for(sycl::range<1>(ne0 * nt), ink_grf256(), [=](sycl::id<1> id) {
         const int64_t d = (int) id[0] % (int) ne0;
         const int64_t t = (int) id[0] / (int) ne0;
         float         s = 0.0f;

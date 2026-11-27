@@ -89,6 +89,7 @@ struct ch_plan {
     attn_prep_kernel attn;
     mix_par          mixp;
     fa_par           fap;
+    std::vector<int> pre;    // nodes run by their regular kernels right before the chain's kernel
     std::vector<ggml_sycl_ink_control> ctl;       // controls
     int              ctl_E = 0, ctl_R = 0;
     std::vector<ggml_sycl_q8_0_gemv_job> jobs;  // projections
@@ -704,8 +705,38 @@ struct ch_planner {
         if (!kv_path(F, 1, chain, outs, A.K) || !kv_path(F, 2, chain, outs, A.V)) {
             return nope("kv");
         }
+        // The gate projection that follows the attention (a regular mat-vec kernel) runs right before this chain, so that
+        // this chain and the attention chain run back to back: a kernel built for 256 registers after one built for
+        // 128, or the other way round, costs ~2 us.
+        static const bool gate_early = !getenv("GGML_SYCL_CHAIN_GATE") || atoi(getenv("GGML_SYCL_CHAIN_GATE"));
+        const ggml_tensor * gm = nullptr;
+        if (gate_early && (ch_mask() & 4)) {
+            const ggml_tensor * u = single_user(F);
+            if (u && u->op == GGML_OP_MUL_MAT && root(u->src[1]) == F && leaf(u->src[0])) {
+                u = single_user(u);
+            }
+            for (int s2 = 0; u && u->op == GGML_OP_MUL && s2 < 2; ++s2) {
+                const ggml_tensor * sg = root(u->src[s2]);
+                if (!node_is(sg, GGML_OP_UNARY) || ggml_get_unary_op(sg) != GGML_UNARY_OP_SIGMOID) {
+                    continue;
+                }
+                const ggml_tensor * c = root(sg->src[0]);
+                if (node_is(c, GGML_OP_MUL_MAT) && leaf(c->src[0]) && S.role[idx(c)] == -1 && idx(c) > idx(F) && !c->view_src &&
+                    !(c->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                    const ggml_tensor * r = root(c->src[1]);
+                    if (leaf(r) || (idx(r) >= 0 && idx(r) < idx(sb))) {
+                        gm = c;
+                    }
+                }
+            }
+        }
+        if (gm) {
+            chain.push_back(gm);
+            outs.push_back(gm);
+            P.pre.push_back(idx(gm));
+        }
         P.kind = 1;
-        if (!finish(chain, outs, P)) {
+        if (!finish(chain, outs, P, sb)) {
             return false;
         }
         fill.push_back([&A, qc, rc, sinks, sb]() {
@@ -1321,7 +1352,12 @@ bool decode_graph(const ggml_cgraph * g) {
     return mmid;
 }
 
-void run(dpct::queue_ptr q, const ch_plan & P) {
+void run(ggml_backend_sycl_context & ctx, const ggml_cgraph * g, const ch_plan & P,
+         bool (*compute)(ggml_backend_sycl_context &, ggml_tensor *)) {
+    dpct::queue_ptr q = ctx.stream();
+    for (int k : P.pre) {
+        compute(ctx, g->nodes[k]);
+    }
     // GGML_SYCL_CHAIN_PROF=1 (direct mode): ticks between the stamps of the kernel, see CH_STAMP
     static const bool prof = getenv("GGML_SYCL_CHAIN_PROF") && atoi(getenv("GGML_SYCL_CHAIN_PROF"));
     if (P.kind == 1 && prof) {
@@ -1478,6 +1514,9 @@ void check(ggml_backend_sycl_context & ctx, const ggml_cgraph * g, const ch_plan
     };
     std::vector<saved> sv;
     for (const auto & e : P.ext) {
+        if (leaf(root(e.first))) {
+            continue;  // weights and graph inputs: no intermediate lands on them, and a mat-vec may reorder its weights
+        }
         sv.push_back({ e.first, e.second, {} });
     }
     for (int k : P.between) {
@@ -1487,7 +1526,7 @@ void check(ggml_backend_sycl_context & ctx, const ggml_cgraph * g, const ch_plan
         s.v.resize(ggml_nbytes(s.t));
         q->memcpy(s.v.data(), s.t->data, s.v.size()).wait();
     }
-    run(q, P);
+    run(ctx, g, P, compute);
     q->wait();
     for (ch_region & r : rs) {
         q->memcpy(r.a.data(), r.base, r.nb).wait();
@@ -1826,5 +1865,5 @@ void ggml_sycl_chain_run(ggml_backend_sycl_context & ctx, const ggml_cgraph * g,
         check(ctx, g, P, compute);
         return;
     }
-    run(ctx.stream(), P);
+    run(ctx, g, P, compute);
 }
