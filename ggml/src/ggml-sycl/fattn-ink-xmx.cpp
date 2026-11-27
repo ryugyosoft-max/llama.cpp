@@ -60,10 +60,12 @@ template <bool Q8> ESIMD_INLINE esimd::simd<uint32_t, 64> inkx_row(const char * 
         auto               b = w.template bit_cast_view<int8_t>();
         auto               h = w.template bit_cast_view<sycl::half>();
         simd<sycl::half, D> out;
+        // [a770] in half: q * d needs at most 19 significant bits, so the one rounding of the half product gives
+        // the bits of the f32 product rounded to half
 #pragma unroll
         for (int blk = 0; blk < 4; ++blk) {
-            const float      d = (float) (sycl::half) h[17 * blk];
-            simd<float, 32>  v = b.template select<32, 1>(34 * blk + 2);
+            const sycl::half     d = h[17 * blk];
+            simd<sycl::half, 32> v = b.template select<32, 1>(34 * blk + 2);
             out.template select<32, 1>(32 * blk) = v * d;
         }
         return out.template bit_cast_view<uint32_t>();
@@ -148,7 +150,12 @@ template <bool Q8> struct inkx_kernel {
         int64_t kt_hi = (int64_t) p.range[2 * wqg + 1] * 16;
         kt_lo = kt_lo > ch * p.chunk ? kt_lo : ch * p.chunk;
         kt_hi = kt_hi < (ch + 1) * p.chunk ? kt_hi : (ch + 1) * p.chunk;
-        for (int64_t kt = kt_lo; kt < kt_hi; kt += 16) {
+        // [a770] this thread's K and V rows (keys 2lt, 2lt + 1 of each tile), advanced by a tile each step instead of
+        // a 64-bit multiply per row and tile
+        const char * kp0 = kb + (kt_lo + lt * 2) * p.nbk1;
+        const char * vp0 = vb + (kt_lo + lt * 2) * p.nbv1;
+        const int64_t kstep = 16 * p.nbk1, vstep = 16 * p.nbv1;
+        for (int64_t kt = kt_lo; kt < kt_hi; kt += 16, kp0 += kstep, vp0 += vstep) {
             const int64_t kl0 = p.n_kv - kt < 16 ? p.n_kv - kt : 16;
             // the work-group's threads load the 16-key K and V tiles into SLM, keys 2lt and 2lt+1 each, already in the
             // DPAS layouts: K as A operands [s][key/8][key%8][8 dwords], V as VNNI B operands [c][kp][8 dims] (dword =
@@ -159,12 +166,12 @@ template <bool Q8> struct inkx_kernel {
                 simd<uint32_t, 64> kr0 = 0, kr1 = 0, vr0 = 0, vr1 = 0;
                 if (p.dbg & 8) {
                 } else if (key0 < kl0) {
-                    kr0 = inkx_row<Q8>(kb + (kt + key0) * p.nbk1);
-                    vr0 = inkx_row<Q8>(vb + (kt + key0) * p.nbv1);
+                    kr0 = inkx_row<Q8>(kp0);
+                    vr0 = inkx_row<Q8>(vp0);
                 }
                 if (key0 + 1 < kl0) {
-                    kr1 = inkx_row<Q8>(kb + (kt + key0 + 1) * p.nbk1);
-                    vr1 = inkx_row<Q8>(vb + (kt + key0 + 1) * p.nbv1);
+                    kr1 = inkx_row<Q8>(kp0 + p.nbk1);
+                    vr1 = inkx_row<Q8>(vp0 + p.nbv1);
                 }
                 const uint32_t ko0 = (key0 / 8) * 256 + (key0 % 8) * 32;
 #pragma unroll
