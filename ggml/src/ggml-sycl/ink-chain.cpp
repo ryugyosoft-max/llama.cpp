@@ -83,6 +83,8 @@ struct ch_plan {
     std::vector<int> outs;   // nodes whose outputs the chain writes
     attn_prep_kernel attn;
     mix_par          mixp;
+    fa_par           fap;
+    bool             fa_q8 = false;
     int              nwg = 0;
     // for the check: what the chain reads from outside (tensor, reading node) and the other nodes of its span
     std::vector<std::pair<const ggml_tensor *, int>> ext;
@@ -185,7 +187,7 @@ struct ch_planner {
 
     // MUL(a, w) L2_NORM SCALE [MUL_MAT(rot, .)] ending at `end` (a [n0, n1] tensor); the nodes go to chain
     struct clip_t {
-        const ggml_tensor * a = nullptr, * w = nullptr, * rot = nullptr, * out = nullptr;
+        const ggml_tensor * a = nullptr, * w = nullptr, * rot = nullptr, * out = nullptr, * tau = nullptr;
         float               gain = 1.0f, eps = 0.0f;
     };
     bool clip(const ggml_tensor * end, int64_t n0, int rot_n, std::vector<const ggml_tensor *> & chain, clip_t & c) {
@@ -199,6 +201,16 @@ struct ch_planner {
                 return nope("clip rot shape");
             }
             d = root(d->src[1]);
+        }
+        if (node_is(d, GGML_OP_MUL) && (ggml_nelements(d->src[0]) == 1 || ggml_nelements(d->src[1]) == 1) && cont_f32(d)) {
+            // times one value (the log-scaled position of the full-attention layers)
+            const int s1 = ggml_nelements(d->src[1]) == 1 ? 1 : 0;
+            c.tau        = d->src[s1];
+            if (c.tau->type != GGML_TYPE_F32 || !cont_f32(d->src[1 - s1])) {
+                return nope("clip tau");
+            }
+            chain.push_back(d);
+            d = root(d->src[1 - s1]);
         }
         if (!node_is(d, GGML_OP_SCALE) || f_param(d, 1) != 0.0f || !cont_f32(d) || d->ne[0] != n0 || d->ne[2] != 1 || d->ne[3] != 1) {
             if (ch_debug() >= 3) {
@@ -232,6 +244,7 @@ struct ch_planner {
     // SCALE(ADD(cur, SSM_CONV(CONCAT(past, cur^T), w))) with the CPY of the window into the state; `sc` is the SCALE
     struct conv_t {
         const ggml_tensor * cur = nullptr, * past = nullptr, * w = nullptr, * cpy = nullptr;
+        const ggml_tensor * dyn = nullptr;  // dynamic taps: [4] per head of 128 channels, by lag (lag 0 is cur)
         float               scale = 1.0f;
         int64_t             C = 0;
     };
@@ -248,6 +261,17 @@ struct ch_planner {
         }
         const ggml_tensor * cv = root(ad->src[1]);
         c.cur                  = ad->src[0];
+        // dynamic taps: ADD(., MUL(CONT(transposed window at one lag), tap of that lag)) around the convolution
+        std::vector<const ggml_tensor *> terms, dchain;
+        while (node_is(cv, GGML_OP_ADD) && terms.size() < 4) {
+            const ggml_tensor * m = root(cv->src[1]);
+            if (!node_is(m, GGML_OP_MUL) || !cont_f32(cv) || ggml_nelements(cv) != C) {
+                return nope("conv dyn add");
+            }
+            terms.push_back(m);
+            dchain.push_back(cv);
+            cv = root(cv->src[0]);
+        }
         if (!node_is(cv, GGML_OP_SSM_CONV) || !cont_f32(cv) || ggml_nelements(cv) != C || !cont_f32(c.cur) || ggml_nelements(c.cur) != C) {
             return nope("conv conv");
         }
@@ -264,6 +288,39 @@ struct ch_planner {
             c.past->nb[1] != 12 || xt->type != GGML_TYPE_F32 || xt->ne[0] != 1 || xt->ne[1] != C || xt->ne[2] != 1 || xt->nb[1] != 4 ||
             xt->data != c.cur->data) {
             return nope("conv window");
+        }
+        if (!terms.empty()) {
+            const char * base = nullptr;
+            int          seen = 0;
+            if (terms.size() != 4 || C % 128 != 0) {
+                return nope("conv dyn count");
+            }
+            for (const ggml_tensor * m : terms) {
+                const ggml_tensor * ct  = root(m->src[0]);
+                const ggml_tensor * tap = m->src[1];
+                if (!node_is(ct, GGML_OP_CONT) || !cont_f32(ct) || ggml_nelements(ct) != C || !cont_f32(m) || ggml_nelements(m) != C ||
+                    m->ne[0] != 128 || !cont_f32(m->src[0]) || root(ct->src[0]) != cc || ct->src[0]->ne[0] != C || ct->src[0]->nb[0] != 16 ||
+                    tap->type != GGML_TYPE_F32 || tap->ne[0] != 1 || tap->ne[1] != C / 128 || tap->nb[1] != 16 || ggml_nelements(tap) != C / 128) {
+                    return nope("conv dyn term");
+                }
+                const ptrdiff_t off = (const char *) ct->src[0]->data - (const char *) cc->data;
+                if (off < 0 || off % 4 != 0 || off > 12) {
+                    return nope("conv dyn window");
+                }
+                const int    lag = 3 - (int) (off / 4);
+                const char * b   = (const char *) tap->data - 4 * lag;
+                if ((seen >> lag & 1) || (base && b != base)) {
+                    return nope("conv dyn lag");
+                }
+                seen |= 1 << lag;
+                base  = b;
+                if (lag == 0) {
+                    c.dyn = tap;
+                }
+                dchain.push_back(m);
+                dchain.push_back(ct);
+            }
+            chain.insert(chain.end(), dchain.begin(), dchain.end());
         }
         // the CPY of rows 1..3 of the window into the state
         for (int k = idx(cc) + 1; k < g->n_nodes && k < idx(cc) + 8; ++k) {
@@ -359,6 +416,7 @@ struct ch_planner {
         P.conv_scale = cv.scale;
         P.n          = (int32_t) (C / 128);
         fill.push_back([&P, cv, sr, ix]() {  // the pointers, once the plan is final (relocate)
+            P.dyn   = cv.dyn ? (const float *) cv.dyn->data : nullptr;
             P.cur   = (const float *) cv.cur->data;
             P.past  = (const float *) cv.past->data;
             P.state = (float *) cv.cpy->data;
@@ -626,6 +684,8 @@ struct ch_planner {
         }
         fill.push_back([&A, qc, rc, sinks, sb]() {
             A.Q.q     = (const float *) qc.a->data;
+            A.Q.tau   = qc.tau ? (const float *) qc.tau->data : nullptr;
+            A.R.tau   = rc.tau ? (const float *) rc.tau->data : nullptr;
             A.Q.dst   = (float *) qc.out->data;
             A.R.r     = (const float *) rc.a->data;
             A.R.sinks = (const float *) sinks->data;
@@ -880,7 +940,7 @@ struct ch_planner {
                     cc.clear();
                     const ggml_tensor * o = x->src[1 - s];
                     if (root(x->src[s])->op == GGML_OP_SCALE && cont_f32(o) && ggml_nelements(o) == C && conv(root(x->src[s]), cc, cv) &&
-                        cv.C == C && !used_outside(root(x->src[s]), { x })) {
+                        cv.C == C && !cv.dyn && !used_outside(root(x->src[s]), { x })) {
                         has_conv = true;
                         resid    = o;
                         cc.push_back(x);
@@ -889,7 +949,7 @@ struct ch_planner {
             }
             if (!has_conv) {
                 cc.clear();
-                if (node_is(x, GGML_OP_SCALE) && conv(x, cc, cv) && cv.C == C) {
+                if (node_is(x, GGML_OP_SCALE) && conv(x, cc, cv) && cv.C == C && !cv.dyn) {
                     has_conv = true;
                 }
             }
@@ -943,6 +1003,90 @@ struct ch_planner {
                 M.dst2   = dsts.size() > 1 ? (float *) dsts[1]->data : nullptr;
                 M.dst3   = dsts.size() > 2 ? (float *) dsts[2]->data : nullptr;
             }
+        });
+        return true;
+    }
+
+    // flash attention F with what follows it: [MUL_MAT(H64, .)] [MUL(., SIGMOID(gate))]
+    bool attn(const ggml_tensor * F, ch_plan & P) {
+        const ggml_tensor * Q = F->src[0], * K = F->src[1], * V = F->src[2], * mask = F->src[3], * sinks = F->src[4], * table = F->src[6],
+                          * ix = F->src[7];
+        if (!Q || !K || !V || !table || !ix || F->src[5]) {
+            return nope("fa srcs");
+        }
+        const int64_t H = Q->ne[2], Hkv = K->ne[2], n_kv = K->ne[1];
+        const bool    q8 = K->type == GGML_TYPE_Q8_0;
+        static const int64_t max_kv = getenv("GGML_SYCL_CHAIN_FA_KV") ? atoll(getenv("GGML_SYCL_CHAIN_FA_KV")) : 1024;
+        if (Q->ne[1] * Q->ne[3] != 1 || Q->ne[0] != 128 || K->ne[0] != 128 || V->ne[0] != 128 || K->type != V->type ||
+            (!q8 && K->type != GGML_TYPE_F16) || H != 3 * Hkv || Hkv < 1 || Hkv > 64 || V->ne[2] != Hkv || V->ne[1] != n_kv || K->ne[3] != 1 ||
+            V->ne[3] != 1 || n_kv < 1 || n_kv > max_kv || K->nb[1] % 4 || V->nb[1] % 4 || K->nb[2] % 4 || V->nb[2] % 4 ||
+            ((uintptr_t) K->data % 4) || ((uintptr_t) V->data % 4) || K->nb[1] >= (1 << 20) || V->nb[1] >= (1 << 20) || !cont_f32(Q) ||
+            ggml_nelements(Q) != 128 * H || !cont_f32(F) || ggml_nelements(F) != 128 * H || F->ne[0] != 128 ||
+            (mask && (mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask) || ggml_nelements(mask) != n_kv || ((uintptr_t) mask->data % 4))) ||
+            ix->type != GGML_TYPE_I32 || !ggml_is_contiguous(ix) || ggml_nelements(ix) != n_kv || !cont_f32(table) || table->ne[1] != H ||
+            ggml_nelements(table) != table->ne[0] * H || (sinks && (!cont_f32(sinks) || ggml_nelements(sinks) != H))) {
+            return nope("fa shape");
+        }
+        std::vector<const ggml_tensor *> chain = { F }, outs;
+        const ggml_tensor *              y     = F;
+        const ggml_tensor *              u     = single_user(F);
+        bool                             unrot = false;
+        if (u && u->op == GGML_OP_MUL_MAT && root(u->src[1]) == F && leaf(u->src[0]) && cont_f32(u->src[0]) && u->src[0]->ne[0] == 64 &&
+            u->src[0]->ne[1] == 64 && ggml_nelements(u->src[0]) == 64 * 64 && cont_f32(u) && ggml_nelements(u) == 128 * H &&
+            cont_f32(u->src[1]) && u->src[1]->ne[0] == 64 && hadamard(u->src[0])) {
+            unrot = true;
+            y     = u;
+            chain.push_back(u);
+            u = single_user(u);
+        }
+        const ggml_tensor * gate = nullptr;
+        if (u && u->op == GGML_OP_MUL && cont_f32(u) && ggml_nelements(u) == 128 * H) {
+            const ggml_tensor * o  = root(u->src[0]) == y ? u->src[1] : u->src[0];
+            const ggml_tensor * sg = root(o);
+            if (node_is(sg, GGML_OP_UNARY) && ggml_get_unary_op(sg) == GGML_UNARY_OP_SIGMOID && cont_f32(sg) && ggml_nelements(sg) == 128 * H &&
+                cont_f32(o) && cont_f32(sg->src[0]) && single_user(sg) == u && root(u->src[0]) != root(u->src[1])) {
+                gate = sg->src[0];
+                chain.push_back(sg);
+                chain.push_back(u);
+                y = u;
+            }
+        }
+        outs.push_back(y);
+        fa_par & A = P.fap;
+        A.n_kv     = (int32_t) n_kv;
+        A.kc       = (int32_t) std::max<int64_t>(8, ((n_kv + FA_T - 1) / FA_T + 7) / 8 * 8);
+        A.nt       = (int32_t) std::max<int64_t>(24, (n_kv + A.kc - 1) / A.kc);
+        A.n_bins   = (int32_t) table->ne[0];
+        A.nbk1     = (int32_t) K->nb[1];
+        A.nbk2     = (int32_t) K->nb[2];
+        A.nbv1     = (int32_t) V->nb[1];
+        A.nbv2     = (int32_t) V->nb[2];
+        A.unrot    = unrot;
+        A.Hkv      = (int32_t) Hkv;
+        {  // a 256-byte read at the last head of the last row must stay inside the cache
+            const ggml_tensor * kr = root(K), * vr = root(V);
+            const char *        ke = (const char *) K->data + (n_kv - 1) * K->nb[1] + (Hkv - 1) * K->nb[2] + 256;
+            const char *        ve = (const char *) V->data + (n_kv - 1) * V->nb[1] + (Hkv - 1) * V->nb[2] + 256;
+            static const bool wide_ok = !getenv("GGML_SYCL_CHAIN_FA_WIDE") || atoi(getenv("GGML_SYCL_CHAIN_FA_WIDE"));
+            A.wide = wide_ok && q8 && ke <= (const char *) kr->data + ggml_nbytes(kr) && ve <= (const char *) vr->data + ggml_nbytes(vr);
+        }
+        memcpy(&A.scale, (const float *) F->op_params, sizeof(float));
+        P.fa_q8 = q8;
+        P.kind  = 3;
+        P.nwg   = (int) Hkv;
+        if (A.nt > FA_T || !finish(chain, outs, P)) {
+            return nope("fa plan");
+        }
+        fill.push_back([&A, Q, K, V, mask, sinks, table, ix, gate, y]() {
+            A.q     = (const float *) Q->data;
+            A.k     = (const char *) K->data;
+            A.v     = (const char *) V->data;
+            A.mask  = mask ? (const uint32_t *) mask->data : nullptr;
+            A.table = (const float *) table->data;
+            A.idx   = (const int32_t *) ix->data;
+            A.sinks = sinks ? (const float *) sinks->data : nullptr;
+            A.gate  = gate ? (const float *) gate->data : nullptr;
+            A.dst   = (float *) y->data;
         });
         return true;
     }
@@ -1022,7 +1166,43 @@ void run(dpct::queue_ptr q, const ch_plan & P) {
         }
         return;
     }
-    if (P.kind == 1) {
+    if (P.kind == 3) {
+        const sycl::nd_range<1> r((size_t) P.fap.Hkv * P.fap.nt, (size_t) P.fap.nt);
+        if (prof) {
+            static uint64_t * dev = nullptr;
+            static double     acc[8];
+            static long       n = 0;
+            if (!dev) {
+                dev = sycl::malloc_device<uint64_t>(64, *g_ch.upq);
+            }
+            q->wait();
+            if (P.fa_q8) {
+                q->parallel_for(r, fa_kernel_t<true, true>{ P.fap, dev }).wait();
+            } else {
+                q->parallel_for(r, fa_kernel_t<true, false>{ P.fap, dev }).wait();
+            }
+            uint64_t h[16];
+            q->memcpy(h, dev, sizeof(h)).wait();
+            static const int sq[][2] = { { 0, 8 }, { 8, 9 }, { 9, 10 }, { 10, 1 }, { 1, 2 }, { 2, 6 }, { 6, 7 }, { 7, 3 }, { 3, 4 }, { 4, 5 }, { 0, 5 } };
+            static double    ac2[11];
+            for (int k = 0; k < 11; ++k) {
+                ac2[k] += (double) (int64_t) (h[sq[k][1]] - h[sq[k][0]]);
+            }
+            if (++n % 400 == 0) {
+                fprintf(stderr, "ink-chain prof attention (us, %ld kernels):", n);
+                for (int k = 0; k < 11; ++k) {
+                    fprintf(stderr, " %d-%d %.2f", sq[k][0], sq[k][1], ac2[k] / 400 / 2260.0);
+                    ac2[k] = 0;
+                }
+                (void) acc;
+                fprintf(stderr, "\n");
+            }
+        } else if (P.fa_q8) {
+            q->parallel_for(r, fa_kernel_t<false, true>{ P.fap, nullptr });
+        } else {
+            q->parallel_for(r, fa_kernel_t<false, false>{ P.fap, nullptr });
+        }
+    } else if (P.kind == 1) {
         q->parallel_for(sycl::nd_range<1>((size_t) P.nwg * CH_W, CH_W), P.attn);
     } else if (P.kind == 2) {
         const sycl::nd_range<1> r((size_t) P.mixp.nt, (size_t) P.mixp.nt);
@@ -1113,6 +1293,23 @@ void check(ggml_backend_sycl_context & ctx, const ggml_cgraph * g, const ch_plan
         if (out->type == GGML_TYPE_F32) {
             const float * fa = (const float *) r.a.data();
             const float * fb = (const float *) r.b.data();
+            {  // the size of the differences that pass: rms of the difference over rms of the reference
+                double sd = 0, sr = 0;
+                for (size_t e = 0; e < r.nb / 4; ++e) {
+                    sd += ((double) fa[e] - fb[e]) * ((double) fa[e] - fb[e]);
+                    sr += (double) fb[e] * fb[e];
+                }
+                static std::map<std::string, std::pair<double, long>> acc;
+                auto & a2 = acc[std::string("kind ") + std::to_string(P.kind) + " " + ggml_op_desc(out)];
+                a2.first  = std::max(a2.first, std::sqrt(sd / std::max(sr, 1e-30)));
+                a2.second++;
+                if (S.n_checked % 200 == 199 && &r == &rs.back()) {
+                    for (auto & kv : acc) {
+                        fprintf(stderr, "ink-chain check: %-20s worst rms difference %.2e of the reference (%ld outputs)\n", kv.first.c_str(),
+                                kv.second.first, kv.second.second);
+                    }
+                }
+            }
             for (size_t e = 0; e < r.nb / 4; ++e) {
                 const double d = std::fabs((double) fa[e] - fb[e]) / std::max(1.0, (double) std::fabs(fb[e]));
                 if (!(d <= 2e-4)) {
@@ -1229,24 +1426,30 @@ void ggml_sycl_chain_prepare(ggml_backend_sycl_context & ctx, const ggml_cgraph 
     }
     std::map<int, int> n_kind;
     for (int i = 0; i < g->n_nodes; ++i) {
-        const ggml_tensor * n    = g->nodes[i];
-        const int           kind = P.idx(n) < 0 ? 0 : n->op == GGML_OP_FLASH_ATTN_EXT ? 1 : n->op == GGML_OP_SOFT_MAX ? 2 : 0;
-        if (!kind || !(ch_mask() & (1 << (kind - 1)))) {
+        const ggml_tensor * n = g->nodes[i];
+        if (P.idx(n) < 0) {
             continue;
         }
-        const size_t f0 = P.fill.size();
-        S.plans.emplace_back();
-        ch_plan & pl = S.plans.back();
-        if (kind == 1 ? P.attn_prep(n, pl) : P.mix(n, pl)) {
-            for (int k : pl.nodes) {
-                S.role[k]  = -2;
-                S.owner[k] = (int) S.plans.size() - 1;
+        // at a flash attention: what prepares it, then the attention itself
+        const int kinds[2] = { n->op == GGML_OP_FLASH_ATTN_EXT ? 1 : n->op == GGML_OP_SOFT_MAX ? 2 : 0, n->op == GGML_OP_FLASH_ATTN_EXT ? 3 : 0 };
+        for (int kind : kinds) {
+            if (!kind || !(ch_mask() & (1 << (kind - 1)))) {
+                continue;
             }
-            S.role[pl.last] = (int) S.plans.size() - 1;
-            n_kind[kind]++;
-        } else {
-            S.plans.pop_back();
-            P.fill.resize(f0);
+            const size_t f0 = P.fill.size();
+            S.plans.emplace_back();
+            ch_plan & pl = S.plans.back();
+            if (kind == 1 ? P.attn_prep(n, pl) : kind == 2 ? P.mix(n, pl) : P.attn(n, pl)) {
+                for (int k : pl.nodes) {
+                    S.role[k]  = -2;
+                    S.owner[k] = (int) S.plans.size() - 1;
+                }
+                S.role[pl.last] = (int) S.plans.size() - 1;
+                n_kind[kind]++;
+            } else {
+                S.plans.pop_back();
+                P.fill.resize(f0);
+            }
         }
     }
     for (auto & f : P.fill) {  // the pointers, now that no output moves any more (relocate)
@@ -1257,8 +1460,8 @@ void ggml_sycl_chain_prepare(ggml_backend_sycl_context & ctx, const ggml_cgraph 
     if (ch_debug()) {
         static int printed = 0;
         if (printed++ < 4) {
-            fprintf(stderr, "ink-chain: %zu chains (attention prep %d, mix %d) in %d nodes, %d outputs moved\n", S.plans.size(),
-                    n_kind[1], n_kind[2], g->n_nodes, S.n_reloc);
+            fprintf(stderr, "ink-chain: %zu chains (attention prep %d, mix %d, attention %d) in %d nodes, %d outputs moved\n",
+                    S.plans.size(), n_kind[1], n_kind[2], n_kind[3], g->n_nodes, S.n_reloc);
             for (auto & w : P.why) {
                 fprintf(stderr, "ink-chain:   no match: %-28s %d\n", w.first.c_str(), w.second);
             }
@@ -1287,6 +1490,13 @@ int ggml_sycl_chain_role(const ggml_cgraph * g, int i) {
         return 0;
     }
     return S.role[i] == -1 ? 0 : S.role[i] == -2 ? 1 : 2;
+}
+
+const char * ggml_sycl_chain_label(int i) {
+    static const char * names[] = { "CHAIN", "CHAIN attention prep", "CHAIN mix", "CHAIN attention" };
+    const ch_state &    S       = g_ch;
+    const int           k       = S.plans[S.role[i]].kind;
+    return k == 2 && S.plans[S.role[i]].mixp.nq > 1 ? "CHAIN mix (queries)" : names[k >= 0 && k <= 3 ? k : 0];
 }
 
 void ggml_sycl_chain_run(ggml_backend_sycl_context & ctx, const ggml_cgraph * g, int i,

@@ -6934,10 +6934,10 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             // [a770] a node of a chain kernel: the chain runs at its last node
             if (chain_role == 2) {
                 if (tl_on) {
-                    g_tl.stamp(*sycl_ctx->stream(), "CHAIN");
+                    g_tl.stamp(*sycl_ctx->stream(), ggml_sycl_chain_label(i));
                 }
                 if (g_rec_count) {
-                    ggml_sycl_rec_stats("CHAIN", false);
+                    ggml_sycl_rec_stats(ggml_sycl_chain_label(i), false);
                 }
                 ggml_sycl_chain_run(*sycl_ctx, cgraph, i, ggml_sycl_compute_forward);
             }
