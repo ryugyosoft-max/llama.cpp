@@ -18,6 +18,9 @@ struct ggml_sycl_conv_window_match {
     int                 n_slots  = 0;
     const ggml_tensor * cont[GGML_SYCL_CONV_WINDOW_MAX_SLOTS] = {};
     const ggml_tensor * cpy[GGML_SYCL_CONV_WINDOW_MAX_SLOTS]  = {};
+    // [a770] Inkling 2 short convolution: no SiLU, silu is the SCALE of ADD(x, conv): dst = res_scale * (x + conv)
+    bool                residual  = false;
+    float               res_scale = 1.0f;
 };
 
 // Purely structural, so graph_optimize and the compute loop see the same answer.

@@ -505,7 +505,19 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
             }
         }
         const ggml_tensor * b = conv_window_base(n);
-        if (b == cache || b == state_base || b == x_base) {
+        if (b == cache) {
+            // [a770] another window's cache copy (Inkling 2 stores K, V, ... of a layer in one cache row): fine
+            // when its rows do not overlap the slots
+            bool overlap = n->op != GGML_OP_CPY;
+            for (int p = 0; !overlap && p < r.n_slots; ++p) {
+                const ggml_tensor * d = r.cpy[p]->src[1];
+                overlap = n->view_offs >= d->view_offs ? n->view_offs - d->view_offs < ggml_nbytes(d) :
+                                                         d->view_offs - n->view_offs < ggml_nbytes(n);
+            }
+            if (overlap) {
+                return false;
+            }
+        } else if (b == state_base || b == x_base) {
             return false;
         }
     }
@@ -518,7 +530,46 @@ bool ggml_sycl_match_conv_window(const ggml_cgraph * cgraph, int node_idx, ggml_
         r.silu     = cgraph->nodes[r.conv_idx + 1];
         r.last_idx = r.conv_idx + 1;
     } else {
-        return false;
+        // [a770] Inkling 2 graph::convolve without input-dependent taps: SSM_CONV, ADD(x, conv), SCALE
+        int k = r.conv_idx + 1;
+        auto next = [&]() -> ggml_tensor * {
+            while (k < cgraph->n_nodes && (cgraph->nodes[k]->op == GGML_OP_RESHAPE || cgraph->nodes[k]->op == GGML_OP_VIEW)) {
+                ++k;
+            }
+            return k < cgraph->n_nodes ? cgraph->nodes[k++] : nullptr;
+        };
+        ggml_tensor * ad = next();
+        const int     ai = k - 1;
+        ggml_tensor * sc = next();
+        const int     si = k - 1;
+        if (!ad || !sc || ad->op != GGML_OP_ADD || sc->op != GGML_OP_SCALE || sc->src[0] != ad ||
+            ad->type != GGML_TYPE_F32 || sc->type != GGML_TYPE_F32 || !ggml_is_contiguous(sc) || !ggml_is_contiguous(ad) ||
+            ggml_nelements(sc) != r.conv->ne[0] * r.conv->ne[1] * r.conv->ne[2]) {
+            return false;
+        }
+        const ggml_tensor * a0 = ad->src[0];
+        const ggml_tensor * a1 = ad->src[1];
+        const bool conv_is_1 = a1 && (a1 == r.conv || a1->view_src == r.conv);
+        const ggml_tensor * xr = conv_is_1 ? a0 : a1;
+        if (!conv_is_1 && !(a0 && (a0 == r.conv || a0->view_src == r.conv))) {
+            return false;
+        }
+        // the residual is x itself (the transposed input of the window), as a contiguous [channels, tokens]
+        if (!xr || conv_window_base(xr) != x_base || !ggml_is_contiguous(xr) || xt->nb[0] != xr->nb[1] ||
+            xt->nb[1] != xr->nb[0] || ggml_node_get_use_count(cgraph, r.conv_idx) != 1 ||
+            ggml_node_get_use_count(cgraph, ai) != 1 || (ad->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            return false;
+        }
+        float scale, sbias;
+        memcpy(&scale, sc->op_params, sizeof(float));
+        memcpy(&sbias, (const float *) sc->op_params + 1, sizeof(float));
+        if (sbias != 0.0f) {
+            return false;
+        }
+        r.silu      = sc;
+        r.last_idx  = si;
+        r.residual  = true;
+        r.res_scale = scale;
     }
     if (r.silu->type != GGML_TYPE_F32 || !ggml_is_contiguous(r.silu)) {
         return false;
@@ -546,7 +597,7 @@ struct conv_window_slots {
 static void kernel_ssm_conv_window(queue & q, const float * state, const float * x, const float * weights,
                                    const float * bias, float * dst, conv_window_slots slots, int d_inner, int n_t,
                                    int n_s, int64_t st_col, int64_t st_ch, int64_t st_seq, int64_t x_tok,
-                                   int64_t x_ch, int64_t x_seq, int64_t cache_seq) {
+                                   int64_t x_ch, int64_t x_seq, int64_t cache_seq, bool residual, float res_scale) {
     constexpr int DC = 4;
     constexpr int NC = DC - 1;
     constexpr int TT = 8;
@@ -597,7 +648,8 @@ static void kernel_ssm_conv_window(queue & q, const float * state, const float *
             if (bias != nullptr) {
                 sumf += b;
             }
-            dst[(static_cast<size_t>(s) * n_t + t) * d_inner + c] = op_silu(sumf);
+            dst[(static_cast<size_t>(s) * n_t + t) * d_inner + c] =
+                residual ? res_scale * (win[NC] + sumf) : op_silu(sumf);
 
             // constant win[] indices keep the window in registers
             for (int p = 0; p < slots.n; ++p) {
@@ -647,5 +699,5 @@ void ggml_sycl_ssm_conv_window(ggml_backend_sycl_context & ctx, const ggml_sycl_
                            static_cast<const float *>(xt->data), static_cast<const float *>(m.conv->src[1]->data),
                            bias, static_cast<float *>(m.silu->data), slots, d_inner, n_t, n_s, state->nb[0] / fs,
                            state->nb[1] / fs, state->nb[2] / fs, xt->nb[0] / fs, xt->nb[1] / fs, xt->nb[2] / fs,
-                           m.cpy[0]->src[1]->nb[1] / fs);
+                           m.cpy[0]->src[1]->nb[1] / fs, m.residual, m.res_scale);
 }

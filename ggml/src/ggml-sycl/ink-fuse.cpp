@@ -828,6 +828,56 @@ static int ink_fuse_mix(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
             return -1;
         }
     }
+    // [a770] prompt batches: the CONTs of graph::build_layer that take query j's row out of the mix result
+    // (CONT(view [1, n_embd, T] at j of [nq, n_embd, T])) are written by the kernel instead, when they are all of the
+    // result's uses and their outputs do not overlap the inputs
+    float *   cdst[4] = { nullptr, nullptr, nullptr, nullptr };
+    int       csel[4] = { 0, 0, 0, 0 };
+    int       ncont   = 0;
+    int       last    = ix[nn - 1];
+    if (prompt_only) {
+        int       jx[4];
+        const int nj = ink_collect(g, ix[nn - 1] + 1, 4, jx);
+        for (int b = 0; b < nj; ++b) {
+            const ggml_tensor * c = g->nodes[jx[b]];
+            const ggml_tensor * v = c->src[0];
+            if (!(c->op == GGML_OP_CONT && v && v->view_src == m2 && c->type == GGML_TYPE_F32 && ggml_is_contiguous(c) &&
+                  ggml_nelements(c) == ne * nt && v->ne[0] == 1 && v->ne[1] == ne && v->ne[2] == nt &&
+                  v->nb[1] == m2->nb[1] && v->nb[2] == m2->nb[2] && v->view_offs % 4 == 0 && v->view_offs / 4 < (size_t) nq &&
+                  !(c->flags & GGML_TENSOR_FLAG_OUTPUT))) {
+                break;
+            }
+            bool clash = false;
+            for (const ggml_tensor * in : { (const ggml_tensor *) cur, (const ggml_tensor *) rn, S, q }) {
+                if (in && in->data && (const char *) c->data < (const char *) in->data + ggml_nbytes(in) &&
+                    (const char *) in->data < (const char *) c->data + ggml_nbytes(c)) {
+                    clash = true;
+                }
+            }
+            if (clash) {
+                break;
+            }
+            cdst[ncont]   = (float *) c->data;
+            csel[ncont++] = (int) (v->view_offs / 4);
+            last          = jx[b];
+        }
+        // every use of the result must be one of these CONTs, through a view of its own: the result's uses are the
+        // views, each view's only use its CONT
+        bool views_ok = ncont > 0 && ggml_node_get_use_count(g, ix[nn - 1]) == ncont;
+        int  nviews   = 0;
+        for (int b = ix[nn - 1] + 1; views_ok && b <= last; ++b) {
+            const ggml_tensor * n = g->nodes[b];
+            if (n->view_src == m2 && n->op != GGML_OP_CONT) {
+                nviews++;
+                views_ok = ggml_node_get_use_count(g, b) == 1;
+            }
+        }
+        views_ok = views_ok && nviews == ncont;
+        if (!views_ok || (m2->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            ncont = 0;
+            last  = ix[nn - 1];
+        }
+    }
     if (rn_out) {
         compute(ctx, rn);
     }
@@ -842,6 +892,10 @@ static int ink_fuse_mix(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
     const float * qp   = (const float *) q->data;
     const int64_t qs1  = q->nb[1] / 4, qs2 = q->ne[2] == 1 ? 0 : q->nb[2] / 4;
     float *       op   = (float *) o.ptr;
+    float *       cd0 = cdst[0], *cd1 = cdst[1], *cd2 = cdst[2], *cd3 = cdst[3];
+    const int     s0 = csel[0], s1 = csel[1], s2 = csel[2], s3 = csel[3];
+    const int     nco = ncont;
+    const bool    to_cont = nco > 0;
     const int     nkt  = (int) nkb + 1;
     const int     nqi  = (int) nq;
     constexpr int WG   = 256;
@@ -941,14 +995,27 @@ static int ink_fuse_mix(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
                         ov[b] += sc[a * 4 + b] * sv;
                     }
                 }
-                for (int b = 0; b < nqi; ++b) {
-                    op[(t * ne + d) * nqi + b] = ov[b];
+                if (to_cont) {
+                    cd0[t * ne + d] = ov[s0];
+                    if (nco > 1) {
+                        cd1[t * ne + d] = ov[s1];
+                    }
+                    if (nco > 2) {
+                        cd2[t * ne + d] = ov[s2];
+                    }
+                    if (nco > 3) {
+                        cd3[t * ne + d] = ov[s3];
+                    }
+                } else {
+                    for (int b = 0; b < nqi; ++b) {
+                        op[(t * ne + d) * nqi + b] = ov[b];
+                    }
                 }
             }
         });
     });
     o.finish(ctx);
-    return ix[nn - 1];
+    return last;
 }
 
 
