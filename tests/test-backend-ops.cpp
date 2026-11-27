@@ -15289,6 +15289,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
 
 
+    // [a770] Inkling 2 relative-bias table: [16, 1025] x [16, 24 heads, 1024 tokens]
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F32, GGML_TYPE_F32, 1025, 24, 16, {1, 1}, {1024, 1}));
+
     // [a770] Inkling 2 Mini prompt batches (ub 1024): gate_up 2304 x 2304, down 2304 x 1152, 128 experts, top 8
     for (ggml_type type_a : {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_NVFP4, GGML_TYPE_IQ4_NL}) {
         const int64_t k = type_a == GGML_TYPE_NVFP4 || type_a == GGML_TYPE_IQ4_NL ? 1152 : 2304;
