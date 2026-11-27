@@ -259,6 +259,170 @@ static int ink_fuse_expert_sum(ggml_backend_sycl_context & ctx, ggml_cgraph * g,
     return ix[nu - 1];
 }
 
+// the expert scale REPEAT(scale[n_expert]) GET_ROWS(., ids) MUL(mm, .) at nodes ix[0..2]
+struct ink_escale {
+    const ggml_tensor * scale, * ids, * mm;
+    ggml_tensor *       mul;
+};
+static bool ink_match_escale(const ggml_cgraph * g, const int * ix, ink_escale & E) {
+    ggml_tensor * rep = g->nodes[ix[0]];
+    ggml_tensor * gr  = g->nodes[ix[1]];
+    ggml_tensor * mul = g->nodes[ix[2]];
+    if (rep->op != GGML_OP_REPEAT || gr->op != GGML_OP_GET_ROWS || mul->op != GGML_OP_MUL) {
+        return false;
+    }
+    const ggml_tensor * scale = rep->src[0];
+    const ggml_tensor * ids   = gr->src[1];
+    const ggml_tensor * mm    = mul->src[0];
+    if (gr->src[0] != rep || mul->src[1] != gr || scale->type != GGML_TYPE_F32 || ggml_nelements(scale) != rep->ne[1] ||
+        rep->ne[0] != 1 || ids->type != GGML_TYPE_I32 || mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm) ||
+        !ggml_is_contiguous(mul) || !ggml_is_contiguous(scale) || gr->ne[0] != 1 || gr->ne[1] != mm->ne[1] ||
+        gr->ne[2] != mm->ne[2] || mm->ne[3] != 1 || ids->ne[0] != mm->ne[1] || ids->ne[1] != mm->ne[2]) {
+        return false;
+    }
+    E = { scale, ids, mm, mul };
+    return true;
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 2b. expert scale + SITU: the 3 nodes of 2. then the 9 of 1. on the two halves of the scaled gate_up
+static int ink_fuse_scale_situ(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i) {
+    int ix[12];
+    if (ink_collect(g, i, 12, ix) != 12) {
+        return -1;
+    }
+    ink_escale E;
+    if (!ink_match_escale(g, ix, E)) {
+        return -1;
+    }
+    ggml_tensor * n[9];
+    for (int k = 0; k < 9; ++k) {
+        n[k] = g->nodes[ix[3 + k]];
+    }
+    const ggml_tensor * gate = n[0]->src[0];
+    const ggml_tensor * up   = n[5]->src[0];
+    if (n[0]->op != GGML_OP_SCALE || !ink_is_unary(n[1], GGML_UNARY_OP_TANH) || n[2]->op != GGML_OP_SCALE ||
+        !ink_is_unary(n[3], GGML_UNARY_OP_SIGMOID) || n[4]->op != GGML_OP_MUL || n[5]->op != GGML_OP_SCALE ||
+        !ink_is_unary(n[6], GGML_UNARY_OP_TANH) || n[7]->op != GGML_OP_SCALE || n[8]->op != GGML_OP_MUL) {
+        return -1;
+    }
+    if (n[1]->src[0] != n[0] || n[2]->src[0] != n[1] || n[3]->src[0] != gate || n[4]->src[0] != n[2] ||
+        n[4]->src[1] != n[3] || n[6]->src[0] != n[5] || n[7]->src[0] != n[6] || n[8]->src[0] != n[4] ||
+        n[8]->src[1] != n[7]) {
+        return -1;
+    }
+    if (gate->view_src != E.mul || up->view_src != E.mul || gate->type != GGML_TYPE_F32 || !ggml_are_same_shape(gate, up) ||
+        !ggml_are_same_shape(gate, n[8]) || !ggml_is_contiguous(n[8]) || gate->nb[0] != 4 || up->nb[0] != 4 ||
+        gate->ne[1] != E.mm->ne[1] || gate->ne[2] != E.mm->ne[2] || gate->ne[3] != 1 || gate->nb[1] != E.mul->nb[1] ||
+        gate->nb[2] != E.mul->nb[2] || up->nb[1] != E.mul->nb[1] || up->nb[2] != E.mul->nb[2] ||
+        ink_bias_of(n[0]) != 0.0f || ink_bias_of(n[2]) != 0.0f || ink_bias_of(n[5]) != 0.0f || ink_bias_of(n[7]) != 0.0f) {
+        return -1;
+    }
+    for (int k = 0; k < 11; ++k) {
+        if (!ink_uses_inside(g, ix[k], ix, 12)) {
+            return -1;
+        }
+    }
+    const float ib = ink_scale_of(n[0]), b = ink_scale_of(n[2]), il = ink_scale_of(n[5]), l = ink_scale_of(n[7]);
+
+    ink_out         o(ctx, n[8], { E.mm, E.scale, E.ids });
+    const float *   sp  = (const float *) E.scale->data;
+    const char *    ip  = (const char *) E.ids->data;
+    const float *   gp  = (const float *) E.mm->data + ((const char *) gate->data - (const char *) E.mul->data) / 4;
+    const float *   up_ = (const float *) E.mm->data + ((const char *) up->data - (const char *) E.mul->data) / 4;
+    float *         dp  = (float *) o.ptr;
+    const int64_t   ne0 = gate->ne[0], ne1 = gate->ne[1], ne2 = gate->ne[2];
+    const int64_t   s1 = gate->nb[1] / 4, s2 = gate->nb[2] / 4;
+    const int64_t   in0 = E.ids->nb[0], in1 = E.ids->nb[1];
+    ctx.stream()->parallel_for(sycl::range<1>(ne0 * ne1 * ne2), [=](sycl::id<1> id) {
+        const int64_t e  = id[0];
+        const int64_t i0 = (int) e % (int) ne0;  // 32-bit: 64-bit division is emulated
+        const int64_t r  = (int) e / (int) ne0;
+        const int64_t i1 = (int) r % (int) ne1;
+        const int64_t i2 = (int) r / (int) ne1;
+        const float   sc = sp[*(const int32_t *) (ip + i1 * in0 + i2 * in1)];
+        const float   x  = gp[i0 + i1 * s1 + i2 * s2] * sc;
+        const float   y  = up_[i0 + i1 * s1 + i2 * s2] * sc;
+        const float   sg = 1.0f / (1.0f + sycl::native::exp(-x));
+        dp[e]            = (b * sycl::tanh(x * ib)) * sg * (l * sycl::tanh(y * il));
+    });
+    o.finish(ctx);
+    return ix[11];
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 3b. expert scale + expert sum: the 3 nodes of 2. then MUL(., w) and the ADDs of 3.
+static int ink_fuse_scale_sum(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i) {
+    int ix3[4];
+    if (ink_collect(g, i, 4, ix3) != 4) {
+        return -1;
+    }
+    ink_escale E;
+    if (!ink_match_escale(g, ix3, E)) {
+        return -1;
+    }
+    ggml_tensor * mul = g->nodes[ix3[3]];
+    if (mul->op != GGML_OP_MUL || mul->src[0] != E.mul) {
+        return -1;
+    }
+    const ggml_tensor * down = E.mul;
+    const ggml_tensor * w    = mul->src[1];
+    const int64_t       nu   = down->ne[1];
+    if (nu < 2 || nu > 32 || w->ne[0] != 1 || w->ne[1] != nu || w->ne[2] != down->ne[2] || w->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(w) || !ggml_is_contiguous(mul) || !ggml_are_same_shape(mul, down)) {
+        return -1;
+    }
+    int ix[36];
+    if (ink_collect(g, i, 3 + (int) nu, ix) != 3 + nu) {
+        return -1;
+    }
+    auto slice_of = [&](const ggml_tensor * v) -> int64_t {
+        if (v->op != GGML_OP_VIEW || v->view_src != mul || v->ne[0] != down->ne[0] || v->ne[1] != down->ne[2]) {
+            return -1;
+        }
+        return v->view_offs % mul->nb[1] == 0 ? (int64_t) (v->view_offs / mul->nb[1]) : -1;
+    };
+    for (int k = 1; k < nu; ++k) {
+        const ggml_tensor * a = g->nodes[ix[3 + k]];
+        if (a->op != GGML_OP_ADD || !ggml_is_contiguous(a)) {
+            return -1;
+        }
+        if (k == 1) {
+            if (slice_of(a->src[0]) != 0 || slice_of(a->src[1]) != 1) {
+                return -1;
+            }
+        } else if (a->src[0] != g->nodes[ix[3 + k - 1]] || slice_of(a->src[1]) != k) {
+            return -1;
+        }
+    }
+    for (int k = 0; k + 1 < 3 + nu; ++k) {
+        if (!ink_uses_inside(g, ix[k], ix, 3 + (int) nu)) {
+            return -1;
+        }
+    }
+    ggml_tensor * out = g->nodes[ix[3 + nu - 1]];
+    ink_out       o(ctx, out, { E.mm, w, E.scale, E.ids });
+    const float * mp  = (const float *) E.mm->data;
+    const float * wp  = (const float *) w->data;
+    const float * sp  = (const float *) E.scale->data;
+    const char *  ip  = (const char *) E.ids->data;
+    float *       op  = (float *) o.ptr;
+    const int64_t ne0 = down->ne[0], nt = down->ne[2];
+    const int64_t in0 = E.ids->nb[0], in1 = E.ids->nb[1];
+    const int     n_u = (int) nu;
+    ctx.stream()->parallel_for(sycl::range<1>(ne0 * nt), [=](sycl::id<1> id) {
+        const int64_t d = (int) id[0] % (int) ne0;
+        const int64_t t = (int) id[0] / (int) ne0;
+        float         s = 0.0f;
+        for (int e = 0; e < n_u; ++e) {
+            s += mp[(t * n_u + e) * ne0 + d] * sp[*(const int32_t *) (ip + e * in0 + t * in1)] * wp[t * n_u + e];
+        }
+        op[id[0]] = s;
+    });
+    o.finish(ctx);
+    return ix[3 + nu - 1];
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // 4. router: SIGMOID(logits) ADD(., bias) ARGSORT GET_ROWS(probs, topk) SUM_ROWS SCALE(1, eps) DIV SCALE(w_scale)
 static int ink_fuse_router(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i) {
@@ -968,7 +1132,13 @@ int ggml_sycl_ink_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
             }
             break;
         case GGML_OP_REPEAT:
-            if (m & 2) {
+            if (m & 1024) {
+                r = ink_fuse_scale_situ(ctx, g, i);
+            }
+            if (r < 0 && (m & 2048)) {
+                r = ink_fuse_scale_sum(ctx, g, i);
+            }
+            if (r < 0 && (m & 2)) {
                 r = ink_fuse_expert_scale(ctx, g, i);
             }
             break;

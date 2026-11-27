@@ -33,4 +33,15 @@ bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(
     const void * vx, const void * vgate, const float * y,
     float * dst, int ncols, int nrows, dpct::queue_ptr stream);
 
+// [a770] Several reordered q8_0 mat-vec products with the same number of columns (a multiple of 32, at least 2048)
+// and single F32 activation columns as one ESIMD kernel: a kernel launch costs ~5 us on DG2, the projections of a
+// decode layer read 2-7 MB each. At most 6 jobs. Returns false when the kernel is not available.
+struct ggml_sycl_q8_0_gemv_job {
+    const void *  vx;
+    const float * y;
+    float *       dst;
+    int           nrows;
+};
+bool ggml_sycl_q8_0_gemv_multi(dpct::queue_ptr stream, const ggml_sycl_q8_0_gemv_job * jobs, int n_jobs, int ncols);
+
 #endif // GGML_SYCL_DMMV_HPP

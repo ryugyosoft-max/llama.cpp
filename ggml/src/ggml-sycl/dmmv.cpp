@@ -1875,6 +1875,75 @@ static void dequantize_mul_mat_vec_q8_0_sycl_reorder_esimd(const void *vx, const
     q8_0_esimd_launch_scaled(esimd_dmmv_row_pair_policy{ vx, dst }, y, ncols, nrows, (nrows + 1) / 2, stream);
 }
 
+// [a770] several q8_0 mat-vec products as one kernel, see dmmv.hpp: the work-groups of job k start at g0[k]
+struct q8_0_multi_par {
+    ggml_sycl_q8_0_gemv_job j[6];
+    int                     g0[6];
+    int                     n;
+    int                     ncols;
+};
+
+ESIMD_INLINE void dequantize_mul_mat_vec_q8_0_multi_esimd(const q8_0_multi_par & P, sycl::local_accessor<float, 1> lmem,
+                                                           const sycl::nd_item<1> & it) {
+    using namespace sycl::ext::intel::esimd;
+    constexpr int WG = 8, STRIPE = 8;
+
+    const int     tid = it.get_local_id(0);
+    const int     g   = it.get_group(0);
+    const void *  vx  = P.j[0].vx;
+    const float * y   = P.j[0].y;
+    float *       dst = P.j[0].dst;
+    int           nrows = P.j[0].nrows, gb = 0;
+#pragma unroll
+    for (int k = 1; k < 6; ++k) {
+        if (k < P.n && g >= P.g0[k]) {
+            vx    = P.j[k].vx;
+            y     = P.j[k].y;
+            dst   = P.j[k].dst;
+            nrows = P.j[k].nrows;
+            gb    = P.g0[k];
+        }
+    }
+    const int          gl       = g - gb;
+    const int          nblk_row = P.ncols / QK8_0;
+    const size_t       nb       = (size_t) nrows * nblk_row;
+    const int8_t *     qs       = (const int8_t *) vx;
+    const sycl::half * dh       = (const sycl::half *) (qs + nb * QK8_0);
+    const int          row_a = 2 * gl, row_b = 2 * gl + 1;
+    const bool         has_b = row_b < nrows;
+    const size_t       base_a = (size_t) row_a * nblk_row;
+    const size_t       base_b = (size_t) row_b * nblk_row;
+
+    simd<float, 32> acc_a = 0.0f;
+    simd<float, 32> acc_b = 0.0f;
+    int ib = 0;
+    for (; ib + WG * STRIPE <= nblk_row; ib += WG * STRIPE) {
+        const int b = ib + tid * STRIPE;
+        simd<float, 256> y_vec = block_load<float, 256>(y + (size_t) b * QK8_0);
+        q8_0_mac_stripe<STRIPE>(qs + (base_a + b) * QK8_0, qs + (base_b + b) * QK8_0, dh + base_a + b, dh + base_b + b, has_b, y_vec, acc_a,
+                                acc_b);
+    }
+    for (int b = ib + tid; b < nblk_row; b += WG) {
+        simd<float, 32> y_vec = block_load<float, 32>(y + (size_t) b * QK8_0);
+        q8_0_mac_stripe<1>(qs + (base_a + b) * QK8_0, qs + (base_b + b) * QK8_0, dh + base_a + b, dh + base_b + b, has_b, y_vec, acc_a, acc_b);
+    }
+    lmem[tid * 2 + 0] = reduce<float>(acc_a, std::plus<>{});
+    lmem[tid * 2 + 1] = reduce<float>(acc_b, std::plus<>{});
+    it.barrier(sycl::access::fence_space::local_space);
+    if (tid == 0) {
+        float sum_a = 0.0f;
+        float sum_b = 0.0f;
+        for (int p = 0; p < WG; ++p) {
+            sum_a += lmem[p * 2 + 0];
+            sum_b += lmem[p * 2 + 1];
+        }
+        dst[row_a] = sum_a;
+        if (has_b) {
+            dst[row_b] = sum_b;
+        }
+    }
+}
+
 // ESIMD fused gate+up+GLU on reordered K-quant SOA weights: one output row (gate
 // and up) per work-group, two independent 32-wide accumulators per super-block.
 // Reuses the DMMV kernels' dequant+MAC primitive (esimd_reorder_q_traits<T>::mac_pair).
@@ -1925,6 +1994,35 @@ bool ggml_sycl_dequantize_mul_mat_vec_glu_reorder_esimd(enum ggml_type src0_type
 }
 
 #endif // GGML_SYCL_DMMV_HAS_ESIMD
+
+bool ggml_sycl_q8_0_gemv_multi(dpct::queue_ptr stream, const ggml_sycl_q8_0_gemv_job * jobs, int n_jobs, int ncols) {
+#ifdef GGML_SYCL_DMMV_HAS_ESIMD
+    if (!g_ggml_sycl_enable_esimd || n_jobs < 1 || n_jobs > 6 || ncols % QK8_0 != 0 || ncols / QK8_0 < 64) {
+        return false;
+    }
+    if (stream == nullptr) {
+        return true;  // availability only
+    }
+    q8_0_multi_par P{};
+    int            groups = 0;
+    for (int k = 0; k < n_jobs; ++k) {
+        P.j[k]  = jobs[k];
+        P.g0[k] = groups;
+        groups += (jobs[k].nrows + 1) / 2;
+    }
+    P.n     = n_jobs;
+    P.ncols = ncols;
+    stream->submit([&](sycl::handler & h) {
+        sycl::local_accessor<float, 1> lmem(sycl::range<1>(8 * 2), h);
+        h.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) groups * 8), sycl::range<1>(8)),
+                       [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] { dequantize_mul_mat_vec_q8_0_multi_esimd(P, lmem, it); });
+    });
+    return true;
+#else
+    (void) stream; (void) jobs; (void) n_jobs; (void) ncols;
+    return false;
+#endif
+}
 
 void ggml_sycl_op_dequantize_mul_mat_vec(
     ggml_backend_sycl_context & ctx,

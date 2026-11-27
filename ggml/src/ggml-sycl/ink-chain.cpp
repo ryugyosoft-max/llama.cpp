@@ -15,6 +15,7 @@
 // only, GGML_SYCL_ENABLE_GRAPH=0: every chain against the regular kernels of its nodes).
 
 #include "ink-chain.hpp"
+#include "dmmv.hpp"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
@@ -36,7 +37,7 @@ using namespace ink_chain;
 namespace {
 
 int ch_mask() {
-    static const int m = getenv("GGML_SYCL_CHAIN") ? (int) strtol(getenv("GGML_SYCL_CHAIN"), nullptr, 0) : 0xffff;
+    static const int m = getenv("GGML_SYCL_CHAIN") ? (int) strtol(getenv("GGML_SYCL_CHAIN"), nullptr, 0) : 0xfff7;  // 8 (projections) gains nothing
     return m;
 }
 int ch_debug() {
@@ -84,6 +85,8 @@ struct ch_plan {
     attn_prep_kernel attn;
     mix_par          mixp;
     fa_par           fap;
+    std::vector<ggml_sycl_q8_0_gemv_job> jobs;  // projections
+    int              job_cols = 0;
     bool             fa_q8 = false;
     int              nwg = 0;
     // for the check: what the chain reads from outside (tensor, reading node) and the other nodes of its span
@@ -1090,6 +1093,84 @@ struct ch_planner {
         });
         return true;
     }
+
+    // a reordered q8_0 projection of a single column
+    bool is_proj(const ggml_tensor * m, int64_t ncols) const {
+        if (!node_is(m, GGML_OP_MUL_MAT) || S.role[idx(m)] != -1) {
+            return false;
+        }
+        const ggml_tensor *           w  = m->src[0], * x = m->src[1];
+        const ggml_tensor_extra_gpu * ex = (const ggml_tensor_extra_gpu *) w->extra;
+        return leaf(w) && w->type == GGML_TYPE_Q8_0 && w->ne[0] == ncols && w->ne[2] == 1 && w->ne[3] == 1 && ex && ex->optimized_feature.reorder &&
+               cont_f32(x) && ggml_nelements(x) == ncols && cont_f32(m) && ggml_nelements(m) == w->ne[1] && w->ne[1] < (1 << 24);
+    }
+
+    // The q8_0 projections of the same width that follow m0 and whose inputs exist when m0 runs (the K, V, Q,
+    // relative and gate projections of a layer): one kernel at m0, the later ones write early into buffers of
+    // their own.
+    bool projections(const ggml_tensor * m0, ch_plan & P) {
+        const int64_t ncols = m0->src[0] ? m0->src[0]->ne[0] : 0;
+        if (ncols % 32 != 0 || ncols < 2048 || !is_proj(m0, ncols) || !ggml_sycl_q8_0_gemv_multi(nullptr, nullptr, 1, (int) ncols)) {
+            return false;
+        }
+        std::vector<const ggml_tensor *> chain = { m0 };
+        const int                        i0    = idx(m0);
+        static const int window = getenv("GGML_SYCL_CHAIN_PROJ_WINDOW") ? atoi(getenv("GGML_SYCL_CHAIN_PROJ_WINDOW")) : 160;
+        for (int k = i0 + 1; k < g->n_nodes && k < i0 + window && chain.size() < 6; ++k) {
+            const ggml_tensor * m = g->nodes[k];
+            if (is_view_or_noop(m)) {
+                continue;
+            }
+            if (m->op == GGML_OP_MUL_MAT_ID) {
+                break;  // the layer's attention is over
+            }
+            if (!is_proj(m, ncols)) {
+                continue;
+            }
+            const ggml_tensor * r = root(m->src[1]);
+            if (!leaf(r) && idx(r) >= i0) {
+                continue;  // its input is made later
+            }
+            chain.push_back(m);
+        }
+        if (ch_debug() >= 3) {
+            std::string d;
+            for (const ggml_tensor * m : chain) {
+                d += " " + std::to_string(idx(m)) + ":" + std::to_string(m->src[0]->ne[1]);
+            }
+            int others = 0;
+            for (int k = i0 + 1; k < g->n_nodes && k < i0 + window; ++k) {
+                const ggml_tensor * m = g->nodes[k];
+                if (m->op == GGML_OP_MUL_MAT_ID) {
+                    break;
+                }
+                if (m->op == GGML_OP_MUL_MAT && leaf(m->src[0]) && m->src[0]->ne[0] == ncols && m->src[0]->ne[1] > 100) {
+                    others++;
+                    const ggml_tensor_extra_gpu * ex = (const ggml_tensor_extra_gpu *) m->src[0]->extra;
+                    d += std::string(" (") + std::to_string(k) + " " + ggml_type_name(m->src[0]->type) + (ex && ex->optimized_feature.reorder ? " r" : " -") +
+                         (S.role[k] != -1 ? " taken" : "") + (!leaf(root(m->src[1])) && idx(root(m->src[1])) >= i0 ? " late" : "") + ")";
+                }
+            }
+            fprintf(stderr, "ink-chain:   proj at %d:%s\n", i0, d.c_str());
+        }
+        if (chain.size() < 2) {
+            return nope("proj alone");
+        }
+        P.kind     = 4;
+        P.nwg      = 0;
+        P.job_cols = (int) ncols;
+        if (!finish(chain, chain, P, m0)) {
+            return false;
+        }
+        P.jobs.resize(chain.size());
+        auto & jobs = P.jobs;
+        fill.push_back([&jobs, chain]() {
+            for (size_t k = 0; k < chain.size(); ++k) {
+                jobs[k] = { chain[k]->src[0]->data, (const float *) chain[k]->src[1]->data, (float *) chain[k]->data, (int) chain[k]->src[0]->ne[1] };
+            }
+        });
+        return true;
+    }
 };
 
 bool decode_graph(const ggml_cgraph * g) {
@@ -1164,6 +1245,10 @@ void run(dpct::queue_ptr q, const ch_plan & P) {
             }
             fprintf(stderr, "\n");
         }
+        return;
+    }
+    if (P.kind == 4) {
+        ggml_sycl_q8_0_gemv_multi(q, P.jobs.data(), (int) P.jobs.size(), P.job_cols);
         return;
     }
     if (P.kind == 3) {
@@ -1431,7 +1516,8 @@ void ggml_sycl_chain_prepare(ggml_backend_sycl_context & ctx, const ggml_cgraph 
             continue;
         }
         // at a flash attention: what prepares it, then the attention itself
-        const int kinds[2] = { n->op == GGML_OP_FLASH_ATTN_EXT ? 1 : n->op == GGML_OP_SOFT_MAX ? 2 : 0, n->op == GGML_OP_FLASH_ATTN_EXT ? 3 : 0 };
+        const int kinds[2] = { n->op == GGML_OP_FLASH_ATTN_EXT ? 1 : n->op == GGML_OP_SOFT_MAX ? 2 : n->op == GGML_OP_MUL_MAT ? 4 : 0,
+                               n->op == GGML_OP_FLASH_ATTN_EXT ? 3 : 0 };
         for (int kind : kinds) {
             if (!kind || !(ch_mask() & (1 << (kind - 1)))) {
                 continue;
@@ -1439,7 +1525,7 @@ void ggml_sycl_chain_prepare(ggml_backend_sycl_context & ctx, const ggml_cgraph 
             const size_t f0 = P.fill.size();
             S.plans.emplace_back();
             ch_plan & pl = S.plans.back();
-            if (kind == 1 ? P.attn_prep(n, pl) : kind == 2 ? P.mix(n, pl) : P.attn(n, pl)) {
+            if (kind == 1 ? P.attn_prep(n, pl) : kind == 2 ? P.mix(n, pl) : kind == 3 ? P.attn(n, pl) : P.projections(n, pl)) {
                 for (int k : pl.nodes) {
                     S.role[k]  = -2;
                     S.owner[k] = (int) S.plans.size() - 1;
@@ -1460,8 +1546,8 @@ void ggml_sycl_chain_prepare(ggml_backend_sycl_context & ctx, const ggml_cgraph 
     if (ch_debug()) {
         static int printed = 0;
         if (printed++ < 4) {
-            fprintf(stderr, "ink-chain: %zu chains (attention prep %d, mix %d, attention %d) in %d nodes, %d outputs moved\n",
-                    S.plans.size(), n_kind[1], n_kind[2], n_kind[3], g->n_nodes, S.n_reloc);
+            fprintf(stderr, "ink-chain: %zu chains (attention prep %d, mix %d, attention %d, projections %d) in %d nodes, %d outputs moved\n",
+                    S.plans.size(), n_kind[1], n_kind[2], n_kind[3], n_kind[4], g->n_nodes, S.n_reloc);
             for (auto & w : P.why) {
                 fprintf(stderr, "ink-chain:   no match: %-28s %d\n", w.first.c_str(), w.second);
             }
@@ -1493,10 +1579,10 @@ int ggml_sycl_chain_role(const ggml_cgraph * g, int i) {
 }
 
 const char * ggml_sycl_chain_label(int i) {
-    static const char * names[] = { "CHAIN", "CHAIN attention prep", "CHAIN mix", "CHAIN attention" };
+    static const char * names[] = { "CHAIN", "CHAIN attention prep", "CHAIN mix", "CHAIN attention", "CHAIN projections" };
     const ch_state &    S       = g_ch;
     const int           k       = S.plans[S.role[i]].kind;
-    return k == 2 && S.plans[S.role[i]].mixp.nq > 1 ? "CHAIN mix (queries)" : names[k >= 0 && k <= 3 ? k : 0];
+    return k == 2 && S.plans[S.role[i]].mixp.nq > 1 ? "CHAIN mix (queries)" : names[k >= 0 && k <= 4 ? k : 0];
 }
 
 void ggml_sycl_chain_run(ggml_backend_sycl_context & ctx, const ggml_cgraph * g, int i,
