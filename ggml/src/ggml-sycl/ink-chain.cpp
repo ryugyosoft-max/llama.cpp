@@ -1002,6 +1002,39 @@ struct ch_planner {
                 outs.push_back(cv.cpy);
             }
         }
+        // cur as the expert sum of the MoE layer before (GGML_SYCL_CHAIN bit 512): its nodes join the chain
+        const ggml_tensor * es[5] = { nullptr, nullptr, nullptr, nullptr, nullptr };
+        if (has_conv && (ch_mask() & 512) && C == 64 * (C / 64)) {
+            const ggml_tensor * cur = root(cv.cur);
+            const int           ic  = idx(cur);
+            for (int k = ic - 1; ic > 0 && k >= 0 && k > ic - 24; --k) {
+                if (g->nodes[k]->op != GGML_OP_REPEAT) {
+                    continue;
+                }
+                int                 ix[40], n_ix = 0;
+                const ggml_tensor * t[5];
+                if (!ggml_sycl_ink_scale_sum_match(g, k, ix, &n_ix, t) || t[4] != cur) {
+                    break;
+                }
+                const ggml_tensor * mm = t[0], * w = t[1], * ids = t[3];
+                bool                ok = mm->ne[1] == 8 && mm->ne[2] == 1 && mm->ne[0] == C && cont_f32(mm) && ids->type == GGML_TYPE_I32 &&
+                          ids->nb[0] == 4 && ggml_nelements(w) == 8 && cont_f32(w) && cont_f32(t[2]);
+                std::vector<const ggml_tensor *> all = chain;
+                for (int j = 0; ok && j < n_ix; ++j) {
+                    ok = S.role[ix[j]] == -1;
+                    all.push_back(g->nodes[ix[j]]);
+                }
+                if (ok && !used_outside(cur, all)) {
+                    for (int j = 0; j < n_ix; ++j) {
+                        chain.push_back(g->nodes[ix[j]]);
+                    }
+                    for (int j = 0; j < 4; ++j) {
+                        es[j] = t[j];
+                    }
+                }
+                break;
+            }
+        }
         const bool x_out = has_conv && used_outside(x, chain);
         if (x_out) {
             outs.push_back(x);
@@ -1028,8 +1061,13 @@ struct ch_planner {
         }
         const ggml_tensor * xin = normed ? states->src[1] : nc->src[0];
         const std::vector<const ggml_tensor *> nwv(nws, nws + 4);
-        fill.push_back([&M, has_conv, cv, resid, x, x_out, xin, stack, query, nc, nc_out, nwv, dsts, nq]() {
+        const std::vector<const ggml_tensor *> esv(es, es + 4);
+        fill.push_back([&M, has_conv, cv, resid, x, x_out, xin, stack, query, nc, nc_out, nwv, dsts, nq, esv]() {
             M.cur    = has_conv ? (const float *) cv.cur->data : nullptr;
+            M.es_mm    = esv[0] ? (const float *) esv[0]->data : nullptr;
+            M.es_w     = esv[0] ? (const float *) esv[1]->data : nullptr;
+            M.es_scale = esv[0] ? (const float *) esv[2]->data : nullptr;
+            M.es_ids   = esv[0] ? (const int32_t *) esv[3]->data : nullptr;
             M.past   = has_conv ? (const float *) cv.past->data : nullptr;
             M.state  = has_conv ? (float *) cv.cpy->data : nullptr;
             M.resid  = resid ? (const float *) resid->data : nullptr;
@@ -1749,6 +1787,24 @@ void ggml_sycl_chain_prepare(ggml_backend_sycl_context & ctx, const ggml_cgraph 
     for (int i = 0; i < g->n_leafs; ++i) {
         if (g->leafs[i]->view_src) {
             P.views[g->leafs[i]->view_src].push_back(g->leafs[i]);
+        }
+    }
+    // An NVFP4 expert down projection may compute the SITU of the gate_up output itself (ink-fuse.cpp, deferred SITU):
+    // then its result must not lie over that output. Moved here, before any chain takes the pointers.
+    for (int i = 0; (ch_mask() & 512) && i < g->n_nodes; ++i) {
+        ggml_tensor * n = g->nodes[i];
+        if (n->op != GGML_OP_MUL_MAT_ID || P.idx(n) < 0 || n->src[0]->type != GGML_TYPE_NVFP4) {
+            continue;
+        }
+        for (int k = i - 1; k >= 0 && k > i - 24; --k) {
+            const ggml_tensor * p = g->nodes[k];
+            if (p->op == GGML_OP_MUL_MAT_ID) {
+                const ch_range a = rng(n), b = rng(p);
+                if (a.lo < b.hi && b.lo < a.hi) {
+                    P.relocate(n);
+                }
+                break;
+            }
         }
     }
     std::map<int, int> n_kind;

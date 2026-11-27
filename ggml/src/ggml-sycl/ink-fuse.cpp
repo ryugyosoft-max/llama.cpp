@@ -6,6 +6,7 @@
 // 32 depth mix, 64 short conv, 128 clip, 256 loop control input, 512 whole loop control
 
 #include "ink-fuse.hpp"
+#include "ink-chain.hpp"
 #include "common.hpp"
 #include "ggml-impl.h"
 
@@ -336,10 +337,16 @@ static int ink_fuse_scale_situ(ggml_backend_sycl_context & ctx, ggml_cgraph * g,
         if ((ink_mask() & 4096) && ink_collect(g, i, 13, ix2) == 13 && ggml_node_get_use_count(g, ix[11]) == 1 &&
             !(n[8]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
             const ggml_tensor * mm2 = g->nodes[ix2[12]];
+            // a chain kernel took its pointers at the start of the compute: the result cannot move any more
+            bool chain_reads = false;
+            for (int q = ix2[12] + 1; q < g->n_nodes && q < ix2[12] + 24; ++q) {
+                chain_reads = chain_reads || ggml_sycl_chain_role(g, q) != 0;
+            }
             if (mm2->op == GGML_OP_MUL_MAT_ID && mm2->src[1] == n[8] && mm2->src[0]->type == GGML_TYPE_NVFP4 &&
                 mm2->src[0]->ne[0] == gate->ne[0] && (gate->ne[0] == 1152 || gate->ne[0] == 2304) && gate->ne[2] <= 8 &&
                 !ink_overlap(mm2, E.ids) && !ink_overlap(mm2, E.scale) && !ink_overlap(n[8], E.mm) && mm2->src[2] == E.ids &&
-                ggml_is_contiguous(mm2) && !(mm2->flags & GGML_TENSOR_FLAG_OUTPUT) && !mm2->view_src) {
+                ggml_is_contiguous(mm2) && !(mm2->flags & GGML_TENSOR_FLAG_OUTPUT) && !mm2->view_src &&
+                !(chain_reads && ink_overlap(mm2, E.mm))) {
                 if (ink_overlap(mm2, E.mm)) {
                     // the allocator put the mat-vec's result over the gate_up output it now reads: the result (and
                     // its views) to a buffer of its own until the end of the graph compute (the buffers stay: a
@@ -448,12 +455,11 @@ void ggml_sycl_ink_situ_flush(ggml_backend_sycl_context & ctx) {
 
 // ---------------------------------------------------------------------------------------------------------------
 // 3b. expert scale + expert sum: the 3 nodes of 2. then MUL(., w) and the ADDs of 3.
-static int ink_fuse_scale_sum(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i) {
+static int ink_match_scale_sum(const ggml_cgraph * g, int i, int * ix, ink_escale & E, const ggml_tensor *& w, int64_t & nu_out) {
     int ix3[4];
     if (ink_collect(g, i, 4, ix3) != 4) {
         return -1;
     }
-    ink_escale E;
     if (!ink_match_escale(g, ix3, E)) {
         return -1;
     }
@@ -462,13 +468,12 @@ static int ink_fuse_scale_sum(ggml_backend_sycl_context & ctx, ggml_cgraph * g, 
         return -1;
     }
     const ggml_tensor * down = E.mul;
-    const ggml_tensor * w    = mul->src[1];
+    w                        = mul->src[1];
     const int64_t       nu   = down->ne[1];
     if (nu < 2 || nu > 32 || w->ne[0] != 1 || w->ne[1] != nu || w->ne[2] != down->ne[2] || w->type != GGML_TYPE_F32 ||
         !ggml_is_contiguous(w) || !ggml_is_contiguous(mul) || !ggml_are_same_shape(mul, down)) {
         return -1;
     }
-    int ix[36];
     if (ink_collect(g, i, 3 + (int) nu, ix) != 3 + nu) {
         return -1;
     }
@@ -496,6 +501,37 @@ static int ink_fuse_scale_sum(ggml_backend_sycl_context & ctx, ggml_cgraph * g, 
             return -1;
         }
     }
+    nu_out = nu;
+    return ix[3 + nu - 1];
+}
+
+bool ggml_sycl_ink_scale_sum_match(const ggml_cgraph * g, int i, int * idx, int * n_idx, const ggml_tensor ** t) {
+    ink_escale          E;
+    const ggml_tensor * w  = nullptr;
+    int64_t             nu = 0;
+    if (g->nodes[i]->op != GGML_OP_REPEAT || ink_match_scale_sum(g, i, idx, E, w, nu) < 0) {
+        return false;
+    }
+    *n_idx = 3 + (int) nu;
+    t[0]   = E.mm;
+    t[1]   = w;
+    t[2]   = E.scale;
+    t[3]   = E.ids;
+    t[4]   = g->nodes[idx[3 + nu - 1]];
+    return true;
+}
+
+static int ink_fuse_scale_sum(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i) {
+    int                 ix[36];
+    ink_escale          E;
+    const ggml_tensor * w  = nullptr;
+    int64_t             nu = 0;
+    if (ink_match_scale_sum(g, i, ix, E, w, nu) < 0) {
+        return -1;
+    }
+    const ggml_tensor * down = E.mul;
+    ggml_tensor *       mul  = g->nodes[ix[3]];
+    (void) mul;
     ggml_tensor * out = g->nodes[ix[3 + nu - 1]];
     ink_out       o(ctx, out, { E.mm, w, E.scale, E.ids });
     const float * mp  = (const float *) E.mm->data;

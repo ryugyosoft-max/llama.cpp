@@ -373,6 +373,9 @@ struct mix_par {
     int32_t       normed = 0;        // x_in is v already
     float         conv_scale = 1.0f, sm_scale = 1.0f, eps1 = 0.0f, eps2 = 0.0f;
     int32_t       C = 0, nb = 0, nq = 1, nt = 0;
+    // cur as the expert sum: cur[c] = sum_e mm[e C + c] * scale[ids[e]] * w[e], 8 experts (es_mm null: cur is read)
+    const float *   es_mm = nullptr, * es_w = nullptr, * es_scale = nullptr;
+    const int32_t * es_ids = nullptr;
 };
 
 // SLM (bytes): up to 32 rows of partial sums, one float per thread, at 256 k (see row_xq, row_sq);
@@ -503,7 +506,21 @@ template <bool PROF, int NQ> struct mix_kernel_t {
         simd<float, 208> PA = 0.0f;  // the old window of the 64 channels (192 floats) and a pad
         if (conv) {
             simd<float, 64> W[4];
-            cu = block_load<float, 64>(M.cur + c0, lp);
+            if (M.es_mm) {
+                const simd<int32_t, 8> id8 = block_load<int32_t, 8>(M.es_ids, lp);
+                const simd<float, 8>   w8  = block_load<float, 8>(M.es_w, lp);
+                simd<float, 64>        E[8];
+#pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    E[e] = block_load<float, 64>(M.es_mm + e * M.C + c0, lp);
+                }
+                const simd<float, 8> s8 = gather<float, 8>(M.es_scale, simd<uint32_t, 8>(id8) * 4u);
+                const simd<float, 8> f8 = s8 * w8;
+                cu = ((E[0] * (float) f8[0] + E[1] * (float) f8[1]) + (E[2] * (float) f8[2] + E[3] * (float) f8[3])) +
+                     ((E[4] * (float) f8[4] + E[5] * (float) f8[5]) + (E[6] * (float) f8[6] + E[7] * (float) f8[7]));
+            } else {
+                cu = block_load<float, 64>(M.cur + c0, lp);
+            }
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 W[j] = block_load<float, 64>(M.taps + j * M.C + c0, lp);

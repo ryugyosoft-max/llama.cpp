@@ -47,3 +47,7 @@ struct ggml_sycl_ink_situ {
 extern ggml_sycl_ink_situ g_ink_situ;
 void ggml_sycl_ink_situ_flush(ggml_backend_sycl_context & ctx);
 void ggml_sycl_ink_situ_end();
+
+// node i (a REPEAT) starts the expert scale + expert sum of one MoE layer: its compute nodes in idx (n_idx of them),
+// tensors t = { the down mat-vec result [C, n_used, T], the routing weights [1, n_used, T], scale, ids, the sum }
+bool ggml_sycl_ink_scale_sum_match(const ggml_cgraph * g, int i, int * idx, int * n_idx, const ggml_tensor ** t);
