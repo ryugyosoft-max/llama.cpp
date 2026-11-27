@@ -25,6 +25,19 @@ constexpr bool ggml_sycl_grouped_gemm_esimd_has = std::is_same_v<block_q_t, bloc
                                                   std::is_same_v<block_q_t, block_iq2_xxs> ||  // [a770]
                                                   std::is_same_v<block_q_t, block_iq2_xs>;
 
+// [a770] SITU epilogue of the expert gate_up GEMM (Inkling 2 prompt batches): set by the caller of a MUL_MAT_ID
+// whose scale + SITU chain it takes over (ink-fuse.cpp); the paired kernel then writes situ(scale * gate, scale * up)
+// into `out` ([M/2, n slots, n tokens]: o1 floats a slot, o2 a token) instead of the GEMM result, and sets `used`
+struct ggml_sycl_gg_situ {
+    bool          on = false;
+    float *       out = nullptr;
+    const float * scale = nullptr;  // per expert
+    float         ib = 0, b = 0, il = 0, l = 0;
+    int64_t       o1 = 0, o2 = 0;
+};
+extern ggml_sycl_gg_situ g_ggml_sycl_gg_situ;
+extern bool              g_ggml_sycl_gg_situ_used;
+
 template <typename block_q_t, typename T, int NW>
 bool ggml_sycl_grouped_gemm_esimd(const char * src0_dd, size_t expert_stride, const ggml_sycl_grouped_gemm_tile * tiles,
                                   const T * packed, float * dst, int M, int Npad, int K,

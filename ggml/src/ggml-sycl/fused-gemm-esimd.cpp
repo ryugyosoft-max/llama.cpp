@@ -89,11 +89,17 @@ template <int MR, bool L2D> struct slice {
     int             m0;
     bool            aos;
     int             bs;
+    int             jump = 0;  // [a770] rows MR/2.. are `jump` rows further (gate and up rows of one thread)
 
     // per row, the byte offset from x of byte `inner` of field f of block ib
     ESIMD_INLINE simd<uint32_t, MR> at(const field & f, const int ib, const int inner) const {
         const int             stride = aos ? bs : f.size;
         simd<uint32_t, MR> o(0, (uint32_t) (bpr * stride));
+        if constexpr (MR >= 16) {
+            if (jump) {
+                o.template select<MR / 2, 1>(MR / 2) += (uint32_t) (jump * bpr * stride);
+            }
+        }
         return o + (uint32_t) ((aos ? f.aos : nblocks * f.pre) + (m0 * bpr + ib) * stride + inner);
     }
 
@@ -1415,7 +1421,7 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct g
 #ifndef GG_PRE_B
 #define GG_PRE_B 2
 #endif
-template <typename block_q_t, typename T, bool AOS, typename A> struct grouped_gemm_esimd_kernel2 {
+template <typename block_q_t, typename T, bool AOS, typename A, bool SITU = false> struct grouped_gemm_esimd_kernel2 {
     using F = grouped_gemm_esimd_a<block_q_t, A::MR>;
 
     const char *                        src0_dd;
@@ -1425,6 +1431,7 @@ template <typename block_q_t, typename T, bool AOS, typename A> struct grouped_g
     int                                 M;
     int                                 K;
     ggml_sycl_grouped_gemm_rows         dst_rows;
+    ggml_sycl_gg_situ                   situ;  // [a770] on: the SITU of the scaled gate and up rows, see below
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         if constexpr (grouped_gemm_built<A>() && !A::L2D) {
@@ -1532,7 +1539,8 @@ template <typename block_q_t, typename T, bool AOS, typename A> struct grouped_g
         const int mblocks = M / MR;
         const int gid     = it.get_global_id(0);
         const int t       = (gid / mblocks) * 2;
-        const int m0      = (gid % mblocks) * MR;
+        // [a770] SITU epilogue: rows m0..m0+7 of the gate half and the same rows of the up half (M / 2 further)
+        const int m0      = SITU ? (gid % mblocks) * (MR / 2) : (gid % mblocks) * MR;
 
         const ggml_sycl_grouped_gemm_tile tile0 = tiles[t];
         const ggml_sycl_grouped_gemm_tile tile1 = tiles[t + 1];
@@ -1545,7 +1553,7 @@ template <typename block_q_t, typename T, bool AOS, typename A> struct grouped_g
         const int bpr = K / F::qk;
         const grouped_gemm_esimd::slice<MR, A::L2D> sl = {
             (const uint8_t *) src0_dd + (size_t) tile0.expert * expert_stride, M, bpr, M * bpr, m0, AOS,
-            (int) sizeof(block_q_t)
+            (int) sizeof(block_q_t), SITU ? M / 2 - MR / 2 : 0
         };
 
         simd<float, RC * NW> acc[RG][NQ];
@@ -1578,6 +1586,37 @@ template <typename block_q_t, typename T, bool AOS, typename A> struct grouped_g
             simd<int32_t, BN>  i1 = gather<int32_t, BN>(mp, mo, cm);
             simd<int32_t, BN>  i2 = gather<int32_t, BN>(mp + 1, mo, cm);
             simd<int32_t, BN>  r1 = i1 % simd<int32_t, BN>((int32_t) dst_rows.ne1);
+            if constexpr (SITU) {
+                // out = b tanh(g/ib') sigmoid(g) * l tanh(u/il'), g and u the gate and up values times the expert's
+                // scale (ink-fuse.cpp, fusion 1), into the SITU node's [M/2, slot, token] rows
+                const float es = situ.scale[tl.expert] * gg_out_scale<F>::v;
+#pragma unroll
+                for (int c = 0; c < BN; ++c) {
+                    if (c >= nc) {
+                        continue;
+                    }
+                    simd<float, RC> gv = acc[0][ti * NT + c / NW].template select<RC, NW>(c % NW);
+                    simd<float, RC> uv = acc[1][ti * NT + c / NW].template select<RC, NW>(c % NW);
+                    gv *= es;
+                    uv *= es;
+                    simd<float, RC> sg = 1.0f / (1.0f + exp(-gv));
+                    simd<float, RC> tg = gv * situ.ib;
+                    simd<float, RC> tu = uv * situ.il;
+                    // tanh(x) = sign(x) (1 - e) / (1 + e), e = exp(-2|x|): no cancellation near 0
+                    auto th = [](simd<float, RC> x) SYCL_ESIMD_FUNCTION {
+                        simd<float, RC> e = exp(-2.0f * abs(x));
+                        simd<float, RC> r = (1.0f - e) / (1.0f + e);
+                        r.merge(-r, x < 0.0f);
+                        return r;
+                    };
+                    tg = th(tg);
+                    tu = th(tu);
+                    simd<float, RC> o = (situ.b * tg) * sg * (situ.l * tu);
+                    float * out = situ.out + (size_t) i2[c] * situ.o2 + (size_t) r1[c] * situ.o1 + m0;
+                    block_store<float, RC>(out, o, element_aligned_tag{});
+                }
+                continue;
+            }
 #pragma unroll
             for (int c = 0; c < BN; ++c) {
                 if (c >= nc) {
@@ -1605,6 +1644,9 @@ static bool grouped_gemm_esimd_weights_ok(const char * w, const size_t expert_st
     const size_t a = l2d ? 64 : 4;
     return (uintptr_t) w % a == 0 && expert_stride % a == 0;
 }
+
+ggml_sycl_gg_situ g_ggml_sycl_gg_situ;
+bool              g_ggml_sycl_gg_situ_used = false;
 
 // 0 off, 1 on (default), 2 on with the joint_matrix kernel's K-split order reproduced (bit-identical output)
 static int ggml_sycl_grouped_gemm_esimd_mode() {
@@ -1643,8 +1685,18 @@ static void grouped_gemm_esimd_launch(const char *                        src0_d
     if constexpr (!A::L2D) {
         if (tiled_b == 2) {  // [a770] paired schedule: two tiles a thread
             const sycl::nd_range<1> r2((size_t) (n_tiles / 2) * (M / A::MR), (size_t) wg);
-            stream->parallel_for(r2, grouped_gemm_esimd_kernel2<block_q_t, T, AOS, A>{ src0_dd, expert_stride, tiles,
-                                                                                       packed, M, K, dst_rows });
+            ggml_sycl_gg_situ situ;
+            if (g_ggml_sycl_gg_situ.on && M % (2 * A::MR) == 0 && A::MR == 16) {
+                situ                       = g_ggml_sycl_gg_situ;
+                g_ggml_sycl_gg_situ_used   = true;
+            }
+            if (situ.on) {
+                stream->parallel_for(r2, grouped_gemm_esimd_kernel2<block_q_t, T, AOS, A, true>{
+                                             src0_dd, expert_stride, tiles, packed, M, K, dst_rows, situ });
+            } else {
+                stream->parallel_for(r2, grouped_gemm_esimd_kernel2<block_q_t, T, AOS, A>{
+                                             src0_dd, expert_stride, tiles, packed, M, K, dst_rows, situ });
+            }
             return;
         }
     }

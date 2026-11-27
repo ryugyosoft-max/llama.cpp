@@ -9,6 +9,7 @@
 #include "ink-fuse.hpp"
 #include "ink-chain.hpp"
 #include "nvfp4-mmvq.hpp"
+#include "fused-gemm-esimd.hpp"
 #include "common.hpp"
 #include "ggml-impl.h"
 
@@ -557,6 +558,74 @@ static int ink_fuse_scale_sum(ggml_backend_sycl_context & ctx, ggml_cgraph * g, 
     });
     o.finish(ctx);
     return ix[3 + nu - 1];
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// 2c. [a770] prompt batches: MUL_MAT_ID(gate_up) + expert scale + SITU (2b.) in the grouped GEMM's epilogue. The GEMM
+// runs with g_ggml_sycl_gg_situ set; if the paired ESIMD kernel took it, the 12 nodes after it are done, else they
+// run as usual.
+static int ink_fuse_mmid_situ(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
+                              bool (*compute)(ggml_backend_sycl_context &, ggml_tensor *)) {
+    ggml_tensor * mm = g->nodes[i];
+    if (!compute || mm->ne[2] < 16 || mm->type != GGML_TYPE_F32 || !ggml_is_contiguous(mm) || mm->ne[0] % 32 != 0) {
+        return -1;
+    }
+    int ix[12];
+    if (ink_collect(g, i + 1, 12, ix) != 12) {
+        return -1;
+    }
+    ink_escale E;
+    if (!ink_match_escale(g, ix, E) || (E.mm != mm && E.mm->view_src != mm) || E.ids != mm->src[2]) {
+        return -1;
+    }
+    ggml_tensor * n[9];
+    for (int k = 0; k < 9; ++k) {
+        n[k] = g->nodes[ix[3 + k]];
+    }
+    const ggml_tensor * gate = n[0]->src[0];
+    const ggml_tensor * up   = n[5]->src[0];
+    if (n[0]->op != GGML_OP_SCALE || !ink_is_unary(n[1], GGML_UNARY_OP_TANH) || n[2]->op != GGML_OP_SCALE ||
+        !ink_is_unary(n[3], GGML_UNARY_OP_SIGMOID) || n[4]->op != GGML_OP_MUL || n[5]->op != GGML_OP_SCALE ||
+        !ink_is_unary(n[6], GGML_UNARY_OP_TANH) || n[7]->op != GGML_OP_SCALE || n[8]->op != GGML_OP_MUL) {
+        return -1;
+    }
+    if (n[1]->src[0] != n[0] || n[2]->src[0] != n[1] || n[3]->src[0] != gate || n[4]->src[0] != n[2] ||
+        n[4]->src[1] != n[3] || n[6]->src[0] != n[5] || n[7]->src[0] != n[6] || n[8]->src[0] != n[4] ||
+        n[8]->src[1] != n[7]) {
+        return -1;
+    }
+    const int64_t h = mm->ne[0] / 2;
+    if (gate->view_src != E.mul || up->view_src != E.mul || gate->view_offs != 0 || up->view_offs != (size_t) h * 4 ||
+        gate->ne[0] != h || up->ne[0] != h || gate->ne[1] != mm->ne[1] || gate->ne[2] != mm->ne[2] ||
+        gate->nb[1] != E.mul->nb[1] || gate->nb[2] != E.mul->nb[2] || up->nb[1] != E.mul->nb[1] ||
+        up->nb[2] != E.mul->nb[2] || !ggml_is_contiguous(n[8]) || n[8]->ne[0] != h || n[8]->ne[1] != mm->ne[1] ||
+        n[8]->ne[2] != mm->ne[2] || ink_bias_of(n[0]) != 0.0f || ink_bias_of(n[2]) != 0.0f || ink_bias_of(n[5]) != 0.0f ||
+        ink_bias_of(n[7]) != 0.0f || ink_overlap(n[8], E.ids) || ink_overlap(n[8], E.scale) ||
+        ink_overlap(n[8], mm->src[1])) {
+        return -1;
+    }
+    for (int k = 0; k < 11; ++k) {
+        if (!ink_uses_inside(g, ix[k], ix, 12)) {
+            return -1;
+        }
+    }
+    if (ggml_node_get_use_count(g, i) != 1 + (E.mm != mm ? 0 : 0) || (mm->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+        return -1;
+    }
+    ggml_sycl_gg_situ & P = g_ggml_sycl_gg_situ;
+    P.on    = true;
+    P.out   = (float *) n[8]->data;
+    P.scale = (const float *) E.scale->data;
+    P.ib = ink_scale_of(n[0]); P.b = ink_scale_of(n[2]); P.il = ink_scale_of(n[5]); P.l = ink_scale_of(n[7]);
+    P.o1 = n[8]->nb[1] / 4; P.o2 = n[8]->nb[2] / 4;
+    g_ggml_sycl_gg_situ_used = false;
+    compute(ctx, mm);
+    P = {};
+    if (g_ggml_sycl_gg_situ_used) {
+        g_ggml_sycl_gg_situ_used = false;
+        return ix[11];
+    }
+    return i;  // the GEMM ran without the epilogue: the chain runs as usual from the next node
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1610,6 +1679,11 @@ int ggml_sycl_ink_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
             }
             if (r < 0 && (m & 128)) {
                 r = ink_fuse_clip(ctx, g, i);
+            }
+            break;
+        case GGML_OP_MUL_MAT_ID:
+            if (m & 32768) {
+                r = ink_fuse_mmid_situ(ctx, g, i, compute);
             }
             break;
         case GGML_OP_MUL_MAT:
