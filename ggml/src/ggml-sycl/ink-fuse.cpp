@@ -3,7 +3,8 @@
 // that the intermediates are not used outside the chain; on any mismatch it returns -1 and the graph runs unfused.
 //
 // GGML_SYCL_INK_FUSE (bit mask, default all but 32: the one-work-group depth mix is slower than the unfused ops in a SYCL graph): 1 SITU, 2 expert scale, 4 expert sum, 8 router, 16 loop control,
-// 32 depth mix, 64 short conv, 128 clip, 256 loop control input, 512 whole loop control, 4096 relative-bias table - sink
+// 32 depth mix, 64 short conv, 128 clip, 256 loop control input, 512 whole loop control, 4096 relative-bias table - sink,
+// 8192 depth mix of prompt batches only (16+ tokens)
 
 #include "ink-fuse.hpp"
 #include "nvfp4-mmvq.hpp"
@@ -588,7 +589,7 @@ static int ink_fuse_control(ggml_backend_sycl_context & ctx, ggml_cgraph * g, in
 // 6. depth mix (inkling2 graph::mix): states = [S; rms_norm(cur)] (S: earlier normalized blocks, optional),
 //    scores = softmax(states^T q / sqrt(n_embd)) over the states, out[j, :, t] = sum_i scores[i, j] states[i]
 //    RMS_NORM(cur) [CONCAT(S, .)] [REPEAT(q)] MUL_MAT(states, q) SOFT_MAX CONT(transpose(states)) MUL_MAT(sm, .)
-static int ink_fuse_mix(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i) {
+static int ink_fuse_mix(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i, bool prompt_only) {
     int ix[7];
     const int nf = ink_collect(g, i, 7, ix);
     if (nf < 5) {
@@ -646,6 +647,9 @@ static int ink_fuse_mix(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i)
     const int64_t       nt   = states->ne[2];
     const int64_t       nkb  = S ? S->ne[1] : 0;
     const int64_t       nq   = q->ne[1];
+    if (prompt_only && nt < 16) {
+        return -1;
+    }
     float               eps, smscale, smbias;
     memcpy(&eps, rn->op_params, sizeof(float));
     memcpy(&smscale, sm->op_params, sizeof(float));
@@ -1274,8 +1278,8 @@ int ggml_sycl_ink_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
             }
             break;
         case GGML_OP_RMS_NORM:
-            if (m & 32) {
-                r = ink_fuse_mix(ctx, g, i);
+            if (m & (32 | 8192)) {
+                r = ink_fuse_mix(ctx, g, i, !(m & 32));
             }
             break;
         case GGML_OP_SSM_CONV:
