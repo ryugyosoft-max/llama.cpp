@@ -3,13 +3,15 @@
 // that the intermediates are not used outside the chain; on any mismatch it returns -1 and the graph runs unfused.
 //
 // GGML_SYCL_INK_FUSE (bit mask, default all but 32: the one-work-group depth mix is slower than the unfused ops in a SYCL graph): 1 SITU, 2 expert scale, 4 expert sum, 8 router, 16 loop control,
-// 32 depth mix, 64 short conv, 128 clip, 256 loop control input, 512 whole loop control
+// 32 depth mix, 64 short conv, 128 clip, 256 loop control input, 512 whole loop control, 4096 relative-bias table - sink
 
 #include "ink-fuse.hpp"
+#include "nvfp4-mmvq.hpp"
 #include "common.hpp"
 #include "ggml-impl.h"
 
 #include <cmath>
+#include <vector>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 // [a770] kernel properties: built for 256 registers, like the chain kernels next to it
@@ -1197,6 +1199,69 @@ void ggml_sycl_ink_control_multi(sycl::queue & q, const ggml_sycl_ink_control * 
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// 4096. relative-bias table minus the sink logit: MUL_MAT(bias [16, M], R [16, H, T]) [MUL_MAT(sink proj)] SUB(., sinks
+//       [1, H, T]); the sink projection the graph orders between the two runs first, unfused
+static int ink_fuse_rel_table(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
+                              bool (*compute)(ggml_backend_sycl_context &, ggml_tensor *)) {
+    int ix[3];
+    const int n = ink_collect(g, i, 3, ix);
+    if (n < 2) {
+        return -1;
+    }
+    const ggml_tensor * mm  = g->nodes[ix[0]];
+    if (mm->op != GGML_OP_MUL_MAT || mm->src[0]->ne[0] != 16 || mm->type != GGML_TYPE_F32) {
+        return -1;
+    }
+    int           last = 1;
+    ggml_tensor * mid  = nullptr;
+    if (g->nodes[ix[1]]->op != GGML_OP_SUB) {
+        if (n < 3 || g->nodes[ix[2]]->op != GGML_OP_SUB) {
+            return -1;
+        }
+        mid  = g->nodes[ix[1]];
+        last = 2;
+    }
+    ggml_tensor *       sub = g->nodes[ix[last]];
+    const ggml_tensor * sk  = sub->src[1];
+    if (sub->src[0] != mm || sub->type != GGML_TYPE_F32 || !ggml_is_contiguous(sub) || !ggml_are_same_shape(mm, sub) ||
+        sub->ne[2] < 16 || !ink_uses_inside(g, ix[0], ix, last + 1)) {  // prompt batches only: decode has chain kernels
+        return -1;
+    }
+    // the middle node must not read the table, and must not be overwritten by the fused output
+    if (mid && (mid->op != GGML_OP_MUL_MAT || mid->src[0] == mm || mid->src[1] == mm || ink_overlap(sub, mid) ||
+                ink_overlap(sub, mid->src[0]) || ink_overlap(sub, mid->src[1]))) {
+        return -1;
+    }
+    if (sk == mm || ink_overlap(sub, mm->src[0]) || ink_overlap(sub, mm->src[1]) || ink_overlap(sub, sk) ||
+        !ggml_sycl_f32_k16_rows(*ctx.stream(), mm->src[0], mm->src[1], sk, nullptr)) {
+        return -1;
+    }
+    // the sink projection runs before the table here, so where the allocator placed its output over an input of
+    // the table (whose last use was the table) it goes to a pool buffer instead; it has no other user then
+    ggml_sycl_pool_alloc<char> mid_tmp(ctx.pool());
+    ggml_tensor                sk_tmp = *sk;
+    if (mid && (ink_overlap(mid, mm->src[0]) || ink_overlap(mid, mm->src[1]))) {
+        if (!ink_uses_inside(g, ix[1], ix, last + 1) || sk->view_src != mid) {
+            GGML_ABORT("ggml-sycl: fused relative-bias table: the sink projection overlaps the table inputs");
+        }
+        void * orig = mid->data;
+        mid->data   = mid_tmp.alloc(ggml_nbytes(mid));
+        sk_tmp.data = (char *) mid->data + ((const char *) sk->data - (const char *) orig);
+        const bool ok = compute(ctx, mid);
+        mid->data   = orig;
+        if (!ok) {
+            GGML_ABORT("ggml-sycl: the sink projection before a fused relative-bias table failed");
+        }
+    } else if (mid && !compute(ctx, mid)) {
+        GGML_ABORT("ggml-sycl: the sink projection before a fused relative-bias table failed");
+    }
+    if (!ggml_sycl_f32_k16_rows(*ctx.stream(), mm->src[0], mm->src[1], &sk_tmp, (float *) sub->data)) {
+        GGML_ABORT("ggml-sycl: fused relative-bias table: shapes not covered");
+    }
+    return ix[last];
+}
+
 int ggml_sycl_ink_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
                        bool (*compute)(ggml_backend_sycl_context &, ggml_tensor *)) {
     const int           m    = ink_mask();
@@ -1248,6 +1313,11 @@ int ggml_sycl_ink_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
             }
             if (r < 0 && (m & 128)) {
                 r = ink_fuse_clip(ctx, g, i);
+            }
+            break;
+        case GGML_OP_MUL_MAT:
+            if (m & 4096) {
+                r = ink_fuse_rel_table(ctx, g, i, compute);
             }
             break;
         case GGML_OP_UNARY:
