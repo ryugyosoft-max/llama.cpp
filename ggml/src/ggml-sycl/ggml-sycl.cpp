@@ -6796,7 +6796,7 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
 struct sycl_timeline {
     bool                     on = getenv("GGML_SYCL_TIMELINE") && atoi(getenv("GGML_SYCL_TIMELINE"));
     uint64_t *               dev = nullptr;
-    static constexpr int     MAXS = 8192;
+    static constexpr int     MAXS = 32768;
     std::vector<std::string> labels;
     long                     graphs = 0;
     double                   total_ticks = 0;
@@ -6836,6 +6836,10 @@ struct sycl_timeline {
         if (shapes && n->op == GGML_OP_FLASH_ATTN_EXT) {
             return std::string("FLASH_ATTN_EXT kv") + std::to_string(n->src[1]->ne[1]) + " q" + std::to_string(n->src[0]->ne[1]) +
                    " " + ggml_type_name(n->src[1]->type);
+        }
+        if (shapes && getenv("GGML_SYCL_TIMELINE_SHAPES")[0] == '2') {  // =2: the shape of every op
+            return std::string(ggml_op_desc(n)) + " " + std::to_string(n->ne[0]) + "x" + std::to_string(n->ne[1]) + "x" +
+                   std::to_string(n->ne[2]);
         }
         return ggml_op_desc(n);
     }
@@ -6887,7 +6891,7 @@ struct sycl_timeline {
             for (auto & kv : per) v.push_back({ kv.second.first, kv.first });
             std::sort(v.rbegin(), v.rend());
             fprintf(stderr, "timeline: %ld decode graphs, %.1f Mticks per graph\n", graphs, total_ticks / graphs / 1e6);
-            for (size_t i = 0; i < v.size() && i < 32; ++i) {
+            for (size_t i = 0; i < v.size() && i < (getenv("GGML_SYCL_TIMELINE_TOP") ? (size_t) atoi(getenv("GGML_SYCL_TIMELINE_TOP")) : 32); ++i) {
                 const auto & a = per[v[i].second];
                 fprintf(stderr, "timeline:   %-34s %5.1f %%  (%.1f per graph, %.2f Mticks/graph)\n", v[i].second.c_str(),
                         100.0 * v[i].first / total_ticks, (double) a.second / graphs, a.first / graphs / 1e6);

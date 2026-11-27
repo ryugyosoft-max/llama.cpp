@@ -297,6 +297,11 @@ template <typename block_q_t, int MR = GROUPED_GEMM_MR> struct grouped_gemm_esim
     static constexpr bool supported = false;
 };
 
+// [a770] formats whose decode emits the permuted k order of iq2_codes_signed (B must be packed to match)
+template <typename block_q_t>
+constexpr bool gg_kperm = std::is_same_v<block_q_t, block_iq2_s> || std::is_same_v<block_q_t, block_iq2_xs> ||
+                          std::is_same_v<block_q_t, block_iq2_xxs>;
+
 // [qs 32][d], one block a k step
 template <int MR> struct grouped_gemm_esimd_a<block_q8_0, MR> {
     static constexpr bool supported = true;
@@ -897,6 +902,72 @@ template <int MR> struct grouped_gemm_esimd_a<block_iq3_xxs, MR> {
     }
 };
 
+// [a770] the iq2_xxs and iq2_xs grids hold only the bytes 8, 25 and 43: in SLM as 2-bit codes, 16 bits an entry
+template <int N> ESIMD_INLINE void iq2_grid_codes_to_slm(const uint64_t * grid) {
+    using namespace grouped_gemm_esimd;
+#pragma unroll 1
+    for (int i = 0; i < N; i += 64) {
+        simd<uint32_t, 128> gw  = block_load<uint32_t, 128>((const uint32_t *) grid + 2 * i);
+        simd<uint16_t, 512> b16 = gw.template bit_cast_view<uint8_t>();
+        simd<uint16_t, 512> c   = 0;
+        c.merge(simd<uint16_t, 512>(1), b16 > 8);
+        c.merge(simd<uint16_t, 512>(2), b16 > 25);
+        simd<uint16_t, 64> acc = 0;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            acc |= simd<uint16_t, 64>(c.template select<64, 8>(k)) << (2 * k);
+        }
+        slm_block_store<uint32_t, 32>(i * 2, acc.template bit_cast_view<uint32_t>());
+    }
+}
+
+// [a770] a row group's 32 values from 4 grid entries a row ([row][4], 2-bit codes), the sign dword of each row
+// (bit 8l + b negates value 8l + b) and the scales of the two k halves
+// The k order within each 16-value half is permuted for the IQ2 formats (kperm): position 2b + e holds value b of
+// grid entry e (k = 8e + b), so that the 8 values of an entry are computed for all rows at once with contiguous
+// writes; the natural order needed a stride-8 destination, which the EU splits into single-element moves (over 600
+// of them a k step). B is packed with the same permutation (ggml_sycl_grouped_gemm_esimd_tiled_b returns 2).
+ESIMD_INLINE grouped_gemm_esimd::a_halves iq2_codes_signed(grouped_gemm_esimd::simd<uint32_t, GROUPED_GEMM_RC * 4> idx,
+                                                           grouped_gemm_esimd::simd<uint32_t, GROUPED_GEMM_RC>     sgr,
+                                                           grouped_gemm_esimd::simd<float, GROUPED_GEMM_RC>        d0,
+                                                           grouped_gemm_esimd::simd<float, GROUPED_GEMM_RC>        d1) {
+    using namespace grouped_gemm_esimd;
+    constexpr int           RC = GROUPED_GEMM_RC;
+    simd<uint32_t, RC * 4>  w  = slm_gather<uint32_t, RC * 4>((idx >> 1) * 4);
+    w                          = (w >> ((idx & 1u) * 16)) & 0xffffu;
+    auto                    wm = w.template bit_cast_view<uint32_t, RC, 4>();
+    // lanes of a half: L = 16 b + 2 row + e
+    simd<uint32_t, RC * 16> ln(0, 1);
+    const simd<uint32_t, RC * 16> bsh = (ln >> 4) * 2u;               // 2 b: the code's bit offset
+    const simd<uint32_t, RC * 16> ssh = ((ln & 1u) * 8u) + (ln >> 4);  // 8 e + b: the sign's bit
+    simd<uint32_t, RC * 2> sgl = sgr.template replicate_vs_w_hs<RC, 1, 2, 0>(0);  // [row][e]
+    a_halves v;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        simd<uint32_t, RC * 2>  wh = wm.template select<RC, 1, 2, 1>(0, 2 * h);  // [row][e]
+        simd<uint32_t, RC * 16> c  = (wh.template replicate<8>() >> bsh) & 3u;
+        simd<float, RC * 16>    f  = simd<float, RC * 16>(8u + 17u * c + (c >> 1));
+        simd<uint32_t, RC * 16> sb = (sgl.template replicate<8>() >> (ssh + 16 * h)) & 1u;
+        f.merge(-f, sb != 0);
+        simd<float, RC * 2>  dl = (h ? d1 : d0).template replicate_vs_w_hs<RC, 1, 2, 0>(0);
+        simd<sycl::half, RC * 16> t = f * dl.template replicate<8>();
+        // [b][row][e pair] -> [row][b][e pair]: an 8 x 8 transpose of dwords
+        auto td = t.template bit_cast_view<uint32_t>();
+        auto vd = v.template bit_cast_view<uint32_t>();
+#pragma unroll
+        for (int r = 0; r < RC; ++r) {
+            vd.template select<8, 1>(h * RC * 8 + r * 8) = td.template select<8, RC>(r);
+        }
+    }
+    return v;
+}
+
+// ksigns_iq2xs[s] for 7-bit s: s with the parity of its bits as bit 7
+template <int N> ESIMD_INLINE grouped_gemm_esimd::simd<uint32_t, N> iq2_sign_byte(grouped_gemm_esimd::simd<uint32_t, N> s) {
+    using namespace grouped_gemm_esimd;
+    return s | ((cbit(s) & 1u) << 7);
+}
+
 // [a770] [d 2][qs 64: 32 grid low bytes, 32 sign bytes][qh 8][scales 8] per 256 values, AoS only. Sub-block j
 // (32 values): entry l = qs[4j + l] | (qh[j] bits 2l..2l+1) << 8 gives 8 values, value 8l + b negated by bit
 // 8l + b of the sign dword at 32 + 4j; times d * (0.5 + nibble) * 0.25, the low nibble of scales[j] for l = 0, 1
@@ -964,28 +1035,103 @@ template <int MR> struct grouped_gemm_esimd_a<block_iq2_s, MR> {
         simd<uint32_t, RC * 4> l(0, 1);
         l &= 3;
         simd<uint32_t, RC * 4> idx = qb | (((qh >> (2 * l)) & 3u) << 8);
-        simd<uint32_t, RC * 4> w   = slm_gather<uint32_t, RC * 4>((idx >> 1) * 4);
-        w                          = (w >> ((idx & 1u) * 16)) & 0xffffu;
-        auto                   wm  = w.template bit_cast_view<uint32_t, RC, 4>();
-        simd<uint32_t, RC>     sgr = r.signs.template select<RC, 1>(g * RC);
-        simd<uint32_t, RC * 16> sg = sgr.template replicate_vs_w_hs<RC, 1, 16, 0>(0);
-        simd<uint32_t, RC * 16> k(0, 1);
-        k &= 15;
-        a_halves v;
+        return iq2_codes_signed(idx, r.signs.template select<RC, 1>(g * RC), r.d0.template select<RC, 1>(g * RC),
+                                r.d1.template select<RC, 1>(g * RC));
+    }
+};
+
+// [a770] [d 2][qs 64] per 256 values, AoS only. Sub-block j (32 values): 4 grid indices (bytes 8j..8j+3) and an
+// aux dword (8j + 4) with 4 x 7-bit sign indices and a 4-bit scale on top: d * (0.5 + s) * 0.25
+template <int MR> struct grouped_gemm_esimd_a<block_iq2_xxs, MR> {
+    static constexpr bool supported = true;
+    static constexpr int  qk        = QK_K;
+    static constexpr bool whole     = false;
+    static constexpr int  slm_bytes = 256 * sizeof(uint16_t);
+    static ESIMD_INLINE void init_slm() { iq2_grid_codes_to_slm<256>(iq2xxs_grid); }
+    struct raw {
+        grouped_gemm_esimd::simd<uint32_t, MR> q;    // the 4 grid indices
+        grouped_gemm_esimd::simd<uint32_t, MR> sg;   // the 32 sign bits
+        grouped_gemm_esimd::simd<float, MR>    d;
+    };
+    struct sb_t {
+        grouped_gemm_esimd::simd<float, MR> d;
+    };
+    static constexpr grouped_gemm_esimd::field QS = { 0, QK_K / 4, 2 }, D = { QK_K / 4, 2, 0 };
+    static bool ok(const int K, const bool aos) { return K % qk == 0 && aos; }
+    template <typename Sl> static ESIMD_INLINE void load_sb(sb_t & sb, const Sl & s, const int ib) {
+        using namespace grouped_gemm_esimd;
+        simd<uint16_t, MR> dh = s.u16(D, ib, 0);
+        sb.d = simd<sycl::half, MR>(dh.template bit_cast_view<sycl::half>());
+    }
+    template <typename Sl> static ESIMD_INLINE void load(raw & r, sb_t & sb, const Sl & s, const int kb, const int j) {
+        using namespace grouped_gemm_esimd;
+        const int              ib  = kb / 8;
+        simd<uint32_t, MR * 2> w   = s.template rows<2>(QS, ib, 8 * j);  // [row][grid, aux]
+        simd<uint32_t, MR>     aux = w.template select<MR, 2>(1);
+        r.q                        = w.template select<MR, 2>(0);
+        r.d                        = sb.d * (0.5f + simd<float, MR>(aux >> 28)) * 0.25f;
+        simd<uint32_t, MR> sg = 0;
 #pragma unroll
-        for (int h = 0; h < 2; ++h) {
-            simd<uint32_t, RC * 2> wh = wm.template select<RC, 1, 2, 1>(0, 2 * h);  // [row][2 entries]
-            simd<float, RC * 16>   f;
-#pragma unroll
-            for (int b = 0; b < 8; ++b) {
-                simd<uint32_t, RC * 2> c = (wh >> (2 * b)) & 3u;
-                f.template select<RC * 2, 8>(b) = simd<float, RC * 2>(8u + 17u * c + (c >> 1));
-            }
-            f.merge(-f, ((sg >> (k + 16 * h)) & 1u) != 0);
-            v.template select<RC * 16, 1>(h * RC * 16) =
-                scale_half(f, h ? r.d1.template select<RC, 1>(g * RC) : r.d0.template select<RC, 1>(g * RC));
+        for (int il = 0; il < 4; ++il) {
+            sg |= iq2_sign_byte<MR>((aux >> (7 * il)) & 127u) << (8 * il);
         }
-        return v;
+        r.sg = sg;
+    }
+    template <int g> static ESIMD_INLINE grouped_gemm_esimd::a_halves decode(raw & r) {
+        using namespace grouped_gemm_esimd;
+        constexpr int          RC  = GROUPED_GEMM_RC;
+        simd<uint32_t, RC * 4> idx = r.q.template select<RC, 1>(g * RC).template bit_cast_view<uint8_t>();
+        simd<float, RC>        d   = r.d.template select<RC, 1>(g * RC);
+        return iq2_codes_signed(idx, r.sg.template select<RC, 1>(g * RC), d, d);
+    }
+};
+
+// [a770] [d 2][qs 32 x u16][scales 8] per 256 values, AoS only. Sub-block j: 4 u16 at 2 + 8j, each a 9-bit grid
+// index and a 7-bit sign index; d * (0.5 + nibble) * 0.25 with the low nibble of scales[j] for entries 0, 1 and
+// the high one for 2, 3
+template <int MR> struct grouped_gemm_esimd_a<block_iq2_xs, MR> {
+    static constexpr bool supported = true;
+    static constexpr int  qk        = QK_K;
+    static constexpr bool whole     = false;
+    static constexpr int  slm_bytes = 512 * sizeof(uint16_t);
+    static ESIMD_INLINE void init_slm() { iq2_grid_codes_to_slm<512>(iq2xs_grid); }
+    struct raw {
+        grouped_gemm_esimd::simd<uint32_t, MR * 2> q;  // [row][2 dwords]: the 4 u16 entries
+        grouped_gemm_esimd::simd<uint32_t, MR>     sg;
+        grouped_gemm_esimd::simd<float, MR>        d0, d1;
+    };
+    struct sb_t {
+        grouped_gemm_esimd::simd<float, MR>    d;
+        grouped_gemm_esimd::simd<uint32_t, MR> sc0, sc1;
+    };
+    static constexpr grouped_gemm_esimd::field QS = { 0, QK_K / 4, 2 }, SC = { QK_K / 4, QK_K / 32, 2 + QK_K / 4 },
+                                               D  = { QK_K / 4 + QK_K / 32, 2, 0 };
+    static bool ok(const int K, const bool aos) { return K % qk == 0 && aos; }
+    template <typename Sl> static ESIMD_INLINE void load_sb(sb_t & sb, const Sl & s, const int ib) {
+        using namespace grouped_gemm_esimd;
+        simd<uint16_t, MR> dh = s.u16(D, ib, 0);
+        sb.d   = simd<sycl::half, MR>(dh.template bit_cast_view<sycl::half>());
+        sb.sc0 = s.template rows<1>(SC, ib, 0);
+        sb.sc1 = s.template rows<1>(SC, ib, 4);
+    }
+    template <typename Sl> static ESIMD_INLINE void load(raw & r, sb_t & sb, const Sl & s, const int kb, const int j) {
+        using namespace grouped_gemm_esimd;
+        const int ib = kb / 8;
+        r.q          = s.template rows<2>(QS, ib, 8 * j);
+        simd<uint32_t, MR> sc = ((j < 4 ? sb.sc0 : sb.sc1) >> (8 * (j % 4))) & 0xffu;
+        r.d0 = sb.d * (0.5f + simd<float, MR>(sc & 0xfu)) * 0.25f;
+        r.d1 = sb.d * (0.5f + simd<float, MR>(sc >> 4)) * 0.25f;
+        simd<uint32_t, MR> w0 = r.q.template select<MR, 2>(0);
+        simd<uint32_t, MR> w1 = r.q.template select<MR, 2>(1);
+        r.sg = iq2_sign_byte<MR>((w0 >> 9) & 127u) | (iq2_sign_byte<MR>(w0 >> 25) << 8) |
+               (iq2_sign_byte<MR>((w1 >> 9) & 127u) << 16) | (iq2_sign_byte<MR>(w1 >> 25) << 24);
+    }
+    template <int g> static ESIMD_INLINE grouped_gemm_esimd::a_halves decode(raw & r) {
+        using namespace grouped_gemm_esimd;
+        constexpr int          RC  = GROUPED_GEMM_RC;
+        simd<uint32_t, RC * 4> e   = r.q.template select<RC * 2, 1>(g * RC * 2).template bit_cast_view<uint16_t>();
+        return iq2_codes_signed(e & 511u, r.sg.template select<RC, 1>(g * RC), r.d0.template select<RC, 1>(g * RC),
+                                r.d1.template select<RC, 1>(g * RC));
     }
 };
 
@@ -1004,6 +1150,7 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct g
     int                       Npad;
     int                       K;
     ggml_sycl_grouped_gemm_rows         dst_rows;
+    bool                      tiled_b;  // [a770] B as [tile][k step][column tile][16 k pairs][NW] (no 2D loads only)
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         if constexpr (grouped_gemm_built<A>()) {
@@ -1106,6 +1253,14 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct g
 #pragma unroll
                 for (int nt = 0; nt < NT; ++nt) {
                     b[nt] = load_2d<uint32_t, NW, 16>(bp, bw - 1, K / 2 - 1, bw - 1, b0 + nt * NW, kb * 16);
+                }
+            } else if (tiled_b) {
+                // [a770] each dpas operand is 16 x NW contiguous dwords: one block load, no reshuffle (the row-wise
+                // layout took 16 loads and 4 x 16 moves a k step)
+                const uint32_t * bt = bp + ((size_t) t * nstep + kb) * (16 * BN);
+#pragma unroll
+                for (int nt = 0; nt < NT; ++nt) {
+                    b[nt] = block_load<uint32_t, 16 * NW>(bt + nt * 16 * NW, overaligned_tag<16>{});
                 }
             } else {
                 simd<uint32_t, 16 * BN> bm;
@@ -1236,14 +1391,15 @@ static void grouped_gemm_esimd_launch(const char *                        src0_d
                                       int                                 K,
                                       const ggml_sycl_grouped_gemm_rows & dst_rows,
                                       int64_t                             n_tiles,
-                                      dpct::queue_ptr                     stream) {
+                                      dpct::queue_ptr                     stream,
+                                      bool                                tiled_b) {
     const sycl::nd_range<1> range((size_t) n_tiles * (M / A::MR), 1);
     if (ggml_sycl_grouped_gemm_esimd_mode() == 2) {
         stream->parallel_for(range, grouped_gemm_esimd_kernel<block_q_t, GGML_SYCL_GROUPED_GEMM_KSPLIT, T, AOS, A>{
-                                        src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, dst_rows });
+                                        src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, dst_rows, tiled_b });
     } else {
         stream->parallel_for(range, grouped_gemm_esimd_kernel<block_q_t, 1, T, AOS, A>{
-                                        src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, dst_rows });
+                                        src0_dd, expert_stride, tiles, packed, dst, M, Npad, K, dst_rows, tiled_b });
     }
 }
 
@@ -1259,7 +1415,8 @@ static bool grouped_gemm_esimd_run(const char *                        src0_dd,
                                    const ggml_sycl_grouped_gemm_rows & dst_rows,
                                    bool                                reordered,
                                    int64_t                             n_tiles,
-                                   dpct::queue_ptr                     stream) {
+                                   dpct::queue_ptr                     stream,
+                                   bool                                tiled_b) {
     using F = grouped_gemm_esimd_a<block_q_t, A::MR>;
     // whole row groups and stored blocks, every K-split range non-empty (also in mode 1, so both
     // modes take the same shapes); B is read with 2D block loads, which want 64-byte aligned
@@ -1269,14 +1426,41 @@ static bool grouped_gemm_esimd_run(const char *                        src0_dd,
         Npad % 16 != 0) {
         return false;
     }
+    if ((tiled_b && A::L2D) || (gg_kperm<block_q_t> && !tiled_b)) {
+        return false;  // the tiled B is for the block-load path only; a permuted decode needs the permuted B
+    }
     if (reordered) {
         grouped_gemm_esimd_launch<block_q_t, T, false, A>(src0_dd, expert_stride, tiles, packed, dst, M, Npad, K,
-                                                          dst_rows, n_tiles, stream);
+                                                          dst_rows, n_tiles, stream, tiled_b);
     } else {
         grouped_gemm_esimd_launch<block_q_t, T, true, A>(src0_dd, expert_stride, tiles, packed, dst, M, Npad, K,
-                                                         dst_rows, n_tiles, stream);
+                                                         dst_rows, n_tiles, stream, tiled_b);
     }
     return true;
+}
+
+// [a770] whether grouped_gemm_esimd_run takes these shapes on an arch without 2D loads (the tiled B layout)
+template <typename block_q_t, typename A>
+static bool grouped_gemm_esimd_accepts_arch(const char * src0_dd, size_t expert_stride, int M, int K, bool reordered,
+                                            const void * packed, int Npad) {
+    using F = grouped_gemm_esimd_a<block_q_t, A::MR>;
+    return !A::L2D && M % A::MR == 0 && F::ok(K, !reordered) && K >= GROUPED_GEMM_QK * GGML_SYCL_GROUPED_GEMM_KSPLIT &&
+           grouped_gemm_esimd_weights_ok(src0_dd, expert_stride, reordered && A::L2D) && ((uintptr_t) packed % 64) == 0 &&
+           Npad % 16 == 0 && K % GROUPED_GEMM_QK == 0;
+}
+
+template <typename block_q_t, int NW>
+int ggml_sycl_grouped_gemm_esimd_tiled_b(const char * src0_dd, size_t expert_stride, int M, int K, bool reordered,
+                                         const void * packed, int Npad) {
+    if constexpr (NW == 8 && grouped_gemm_built<grouped_gemm_xehpg>()) {
+        static const bool on = !getenv("GGML_SYCL_GG_TILED_B") || atoi(getenv("GGML_SYCL_GG_TILED_B")) != 0;
+        const bool ok = on && ggml_sycl_grouped_gemm_esimd_enabled() &&
+               grouped_gemm_esimd_accepts_arch<block_q_t, grouped_gemm_xehpg>(src0_dd, expert_stride, M, K, reordered,
+                                                                             packed, Npad);
+        return ok ? (gg_kperm<block_q_t> ? 2 : 1) : 0;
+    } else {
+        return 0;
+    }
 }
 
 template <typename block_q_t, typename T, int NW>
@@ -1291,24 +1475,27 @@ bool ggml_sycl_grouped_gemm_esimd(const char *                        src0_dd,
                                   const ggml_sycl_grouped_gemm_rows & dst_rows,
                                   bool                                reordered,
                                   int64_t                             n_tiles,
-                                  dpct::queue_ptr                     stream) {
+                                  dpct::queue_ptr                     stream,
+                                  bool                                tiled_b) {
     static_assert(grouped_gemm_esimd_a<block_q_t>::supported == ggml_sycl_grouped_gemm_esimd_has<block_q_t>,
                   "the header's format list and the formats implemented here must agree");
     static_assert(NW == 8 || NW == 16, "the dpas widths of Xe-HPG and of Xe2 / Xe-HPC");
     if constexpr (NW == 16) {
         return grouped_gemm_esimd_run<block_q_t, T, grouped_gemm_xe2>(src0_dd, expert_stride, tiles, packed, dst, M,
-                                                                      Npad, K, dst_rows, reordered, n_tiles, stream);
+                                                                      Npad, K, dst_rows, reordered, n_tiles, stream, tiled_b);
     } else {
         return grouped_gemm_esimd_run<block_q_t, T, grouped_gemm_xehpg>(src0_dd, expert_stride, tiles, packed, dst, M,
-                                                                        Npad, K, dst_rows, reordered, n_tiles, stream);
+                                                                        Npad, K, dst_rows, reordered, n_tiles, stream, tiled_b);
     }
 }
 
 #define GROUPED_GEMM_ESIMD_INSTANCE_T(block_q_t, T, NW)                                               \
     template bool ggml_sycl_grouped_gemm_esimd<block_q_t, T, NW>(                                     \
         const char *, size_t, const ggml_sycl_grouped_gemm_tile *, const T *, float *, int, int, int, \
-        const ggml_sycl_grouped_gemm_rows &, bool, int64_t, dpct::queue_ptr);
+        const ggml_sycl_grouped_gemm_rows &, bool, int64_t, dpct::queue_ptr, bool);
 #define GROUPED_GEMM_ESIMD_INSTANCE(block_q_t)                                \
+    template int ggml_sycl_grouped_gemm_esimd_tiled_b<block_q_t, 8>(const char *, size_t, int, int, bool, const void *, int); \
+    template int ggml_sycl_grouped_gemm_esimd_tiled_b<block_q_t, 16>(const char *, size_t, int, int, bool, const void *, int); \
     GROUPED_GEMM_ESIMD_INSTANCE_T(block_q_t, sycl::half, 16)                  \
     GROUPED_GEMM_ESIMD_INSTANCE_T(block_q_t, sycl::ext::oneapi::bfloat16, 16) \
     GROUPED_GEMM_ESIMD_INSTANCE_T(block_q_t, sycl::half, 8)                   \
@@ -1325,3 +1512,5 @@ GROUPED_GEMM_ESIMD_INSTANCE(block_q5_K)
 GROUPED_GEMM_ESIMD_INSTANCE(block_q4_K)
 GROUPED_GEMM_ESIMD_INSTANCE(block_nvfp4)
 GROUPED_GEMM_ESIMD_INSTANCE(block_iq2_s)
+GROUPED_GEMM_ESIMD_INSTANCE(block_iq2_xxs)
+GROUPED_GEMM_ESIMD_INSTANCE(block_iq2_xs)

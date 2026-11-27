@@ -708,6 +708,94 @@ bool ggml_sycl_f32_gemv(ggml_backend_sycl_context & ctx, const ggml_tensor * src
 // scores / weighted sums the mix fusion did not take, M and N up to 16 per token). dst[i, j, b] =
 // sum_k src0[k, i, b0] src1[k, j, b] with src0 broadcast over the batch dims. One work-item per output
 // for K <= 32, one sub-group per output for small M and N.
+// [a770] y[i, c] = sum_k a[k, i] b[k, c] (- s[c]) for K = 16 and one matrix a of M <= 2048 rows (Inkling 2: the
+// relative-bias table, M = 1025, minus the sink logit of each query and head). A work-group of 256 keeps R rows
+// of a per work-item in registers and walks TB_C columns; b and s are read once per column (uniform), y is
+// written in rows of 256 consecutive floats. The one-output-per-item kernel below gathered a and b for every
+// output: 2.4 ms per 1025 x 24 x 1024 table, this one is bound by its 100 MB of writes.
+namespace {
+constexpr int TB_WG = 256;
+constexpr int TB_C  = 128;
+template <int R>
+static void f32_k16_rows_launch(sycl::queue & q, const char * a, int64_t a1, int M, const char * b, int64_t b1,
+                                int64_t b2, int N, int B2, const char * s, int64_t s1, int64_t s2, float * y) {
+    const int     ncol = N * B2;
+    const int     nwg  = (ncol + TB_C - 1) / TB_C;
+    q.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) nwg * TB_WG), sycl::range<1>(TB_WG)),
+                   [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+        const int lid = it.get_local_id(0);
+        const int c0  = it.get_group(0) * TB_C;
+        sycl::float4 ar[R][4];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const int i = lid + r * TB_WG;
+            const sycl::float4 * ap = (const sycl::float4 *) (a + (size_t) (i < M ? i : 0) * a1);
+#pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                ar[r][v] = ap[v];
+            }
+        }
+        const int c1 = c0 + TB_C < ncol ? c0 + TB_C : ncol;
+        for (int c = c0; c < c1; ++c) {
+            const int i2 = c / N;
+            const int j  = c - i2 * N;
+            const sycl::float4 * bp = (const sycl::float4 *) (b + (size_t) j * b1 + (size_t) i2 * b2);
+            const sycl::float4   bv0 = bp[0], bv1 = bp[1], bv2 = bp[2], bv3 = bp[3];
+            const float          sv  = s ? *(const float *) (s + (size_t) j * s1 + (size_t) i2 * s2) : 0.0f;
+            float * yc = y + (size_t) c * M;
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                const int    i = lid + r * TB_WG;
+                sycl::float4 t = ar[r][0] * bv0;
+                t += ar[r][1] * bv1;
+                t += ar[r][2] * bv2;
+                t += ar[r][3] * bv3;
+                if (i < M) {
+                    yc[i] = ((t.x() + t.y()) + (t.z() + t.w())) - sv;
+                }
+            }
+        }
+    });
+}
+}  // namespace
+
+bool ggml_sycl_f32_k16_rows(sycl::queue & q, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * sub,
+                            float * y) {
+    static const bool off = getenv("GGML_SYCL_F32_K16") && atoi(getenv("GGML_SYCL_F32_K16")) == 0;
+    if (off || src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 || src0->ne[0] != 16 || src1->ne[0] != 16 ||
+        src0->nb[0] != 4 || src1->nb[0] != 4 || src0->ne[2] != 1 || src0->ne[3] != 1 || src1->ne[3] != 1 ||
+        src0->ne[1] > 8 * TB_WG || src0->nb[1] % 16 || src1->nb[1] % 16 || src1->nb[2] % 16 ||
+        (uintptr_t) src0->data % 16 || (uintptr_t) src1->data % 16 || src1->ne[1] * src1->ne[2] > INT32_MAX) {
+        return false;
+    }
+    if (sub && (sub->type != GGML_TYPE_F32 || sub->ne[0] != 1 || sub->ne[1] != src1->ne[1] || sub->ne[2] != src1->ne[2] ||
+                sub->ne[3] != 1)) {
+        return false;
+    }
+    if (!y) {
+        return true;  // check only
+    }
+    const int M = (int) src0->ne[1], N = (int) src1->ne[1], B2 = (int) src1->ne[2];
+    const char *  s  = sub ? (const char *) sub->data : nullptr;
+    const int64_t s1 = sub ? sub->nb[1] : 0, s2 = sub ? sub->nb[2] : 0;
+    const int     R  = (M + TB_WG - 1) / TB_WG;
+    auto go = [&](auto rc) {
+        f32_k16_rows_launch<decltype(rc)::value>(q, (const char *) src0->data, src0->nb[1], M, (const char *) src1->data,
+                                                 src1->nb[1], src1->nb[2], N, B2, s, s1, s2, y);
+    };
+    switch (R) {
+        case 1: go(std::integral_constant<int, 1>{}); break;
+        case 2: go(std::integral_constant<int, 2>{}); break;
+        case 3: go(std::integral_constant<int, 3>{}); break;
+        case 4: go(std::integral_constant<int, 4>{}); break;
+        case 5: go(std::integral_constant<int, 5>{}); break;
+        case 6: go(std::integral_constant<int, 6>{}); break;
+        case 7: go(std::integral_constant<int, 7>{}); break;
+        default: go(std::integral_constant<int, 8>{}); break;
+    }
+    return true;
+}
+
 bool ggml_sycl_f32_small_mm(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                             ggml_tensor * dst) {
     static const bool off = getenv("GGML_SYCL_F32_SMALL") && atoi(getenv("GGML_SYCL_F32_SMALL")) == 0;
@@ -730,6 +818,9 @@ bool ggml_sycl_f32_small_mm(ggml_backend_sycl_context & ctx, const ggml_tensor *
     const int64_t b1 = src1->nb[1], b2 = src1->nb[2], b3 = src1->nb[3];
     const int64_t r2 = B2 / src0->ne[2], r3 = B3 / src0->ne[3];
     const int64_t nout = M * N * B2 * B3;
+    if (tinyK && M >= 256 && ggml_sycl_f32_k16_rows(*ctx.stream(), src0, src1, nullptr, y)) {
+        return true;
+    }
     if (tinyK) {
         const int Ki = (int) K;
         ctx.stream()->parallel_for(sycl::range<1>(nout), [=](sycl::id<1> id) {

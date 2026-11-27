@@ -37,7 +37,8 @@ struct inkx_params {
     float * part;      // [n_chunks][n_q_tot][H][2 + D] when split along the keys
     int64_t chunk;     // keys per chunk (multiple of 16)
     int     n_chunks;
-    int64_t n_wg;      // work-groups per chunk  // per (stream, work-group of WT query blocks): first, last+1 16-key tile with an unmasked key
+    int64_t n_wg;      // work-groups per chunk
+    int     idx_al;    // [a770] idx rows 64-byte aligned: block loads of 16 bins  // per (stream, work-group of WT query blocks): first, last+1 16-key tile with an unmasked key
 };
 
 constexpr int D  = 128;
@@ -50,19 +51,21 @@ template <bool Q8> ESIMD_INLINE esimd::simd<uint32_t, 64> inkx_row(const char * 
     if constexpr (!Q8) {
         return block_load<uint32_t, 64>((const uint32_t *) r);
     } else {
-        // 136 bytes, 4-byte aligned: 34 dwords
-        simd<uint32_t, 32> w0 = gather<uint32_t, 32>((const uint32_t *) r, simd<uint32_t, 32>(0, 4));
-        simd<uint32_t, 2>  w1 = gather<uint32_t, 2>((const uint32_t *) r, simd<uint32_t, 2>(128, 4));
+        // 136 bytes, 4-byte aligned: 34 dwords. [a770] LSC block loads (one address a message; the cache hints
+        // select the LSC path, which takes 4-byte aligned rows) instead of gathers of 32 addresses
+        constexpr properties props{ cache_hint_L1<cache_hint::cached>, cache_hint_L2<cache_hint::cached>, alignment<4> };
         simd<uint32_t, 34> w;
-        w.template select<32, 1>(0) = w0;
-        w.template select<2, 1>(32) = w1;
+        w.template select<32, 1>(0) = block_load<uint32_t, 32>((const uint32_t *) r, props);
+        w.template select<2, 1>(32) = block_load<uint32_t, 2>((const uint32_t *) r + 32, props);
         auto               b = w.template bit_cast_view<int8_t>();
         auto               h = w.template bit_cast_view<sycl::half>();
         simd<sycl::half, D> out;
+        // [a770] in half: q * d needs at most 19 significant bits, so the one rounding of the half product gives
+        // the bits of the f32 product rounded to half
 #pragma unroll
         for (int blk = 0; blk < 4; ++blk) {
-            const float      d = (float) (sycl::half) h[17 * blk];
-            simd<float, 32>  v = b.template select<32, 1>(34 * blk + 2);
+            const sycl::half     d = h[17 * blk];
+            simd<sycl::half, 32> v = b.template select<32, 1>(34 * blk + 2);
             out.template select<32, 1>(32 * blk) = v * d;
         }
         return out.template bit_cast_view<uint32_t>();
@@ -119,11 +122,40 @@ template <bool Q8> struct inkx_kernel {
         const char *  vb   = p.v + (int64_t) g * p.nbv2 + is * p.nbv3;
         const int64_t qq0  = is * p.n_q + q0;  // flattened query index of row 0
 
+        // [a770] the bias of the last bin (distance >= extent, the far keys of the full-attention layers) per row
+        simd<float, 8> tex;
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const int64_t qq = active ? qq0 + (q < nq ? q : nq - 1) : is * p.n_q;
+            tex[q] = p.table[(qq * p.H + hh) * p.n_bins + p.n_bins - 1];
+        }
+        const int32_t far_bin = (int32_t) p.n_bins - 1;
+        // [a770] hoisted: a 64-bit remainder in the key loop was a call to an emulation routine every tile
+        const sycl::half * mrow0 = p.mask + (is % p.mask_ne3) * p.mask_nb3;
+        // the mask, bin and table rows of the 8 queries, once (64-bit address arithmetic per row and tile was a
+        // good part of the loop)
+        const sycl::half * mrow[8];
+        const int32_t *    irow[8];
+        const float *      trow[8];
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const int64_t iq = active ? q0 + (q < nq ? q : nq - 1) : 0;
+            const int64_t qq = active ? qq0 + (q < nq ? q : nq - 1) : is * p.n_q;
+            mrow[q] = mrow0 + iq * p.mask_nb1;
+            irow[q] = p.idx + qq * p.idx_nb1;
+            trow[q] = p.table + (qq * p.H + hh) * p.n_bins;
+        }
+
         int64_t kt_lo = (int64_t) p.range[2 * wqg] * 16;
         int64_t kt_hi = (int64_t) p.range[2 * wqg + 1] * 16;
         kt_lo = kt_lo > ch * p.chunk ? kt_lo : ch * p.chunk;
         kt_hi = kt_hi < (ch + 1) * p.chunk ? kt_hi : (ch + 1) * p.chunk;
-        for (int64_t kt = kt_lo; kt < kt_hi; kt += 16) {
+        // [a770] this thread's K and V rows (keys 2lt, 2lt + 1 of each tile), advanced by a tile each step instead of
+        // a 64-bit multiply per row and tile
+        const char * kp0 = kb + (kt_lo + lt * 2) * p.nbk1;
+        const char * vp0 = vb + (kt_lo + lt * 2) * p.nbv1;
+        const int64_t kstep = 16 * p.nbk1, vstep = 16 * p.nbv1;
+        for (int64_t kt = kt_lo; kt < kt_hi; kt += 16, kp0 += kstep, vp0 += vstep) {
             const int64_t kl0 = p.n_kv - kt < 16 ? p.n_kv - kt : 16;
             // the work-group's threads load the 16-key K and V tiles into SLM, keys 2lt and 2lt+1 each, already in the
             // DPAS layouts: K as A operands [s][key/8][key%8][8 dwords], V as VNNI B operands [c][kp][8 dims] (dword =
@@ -134,12 +166,12 @@ template <bool Q8> struct inkx_kernel {
                 simd<uint32_t, 64> kr0 = 0, kr1 = 0, vr0 = 0, vr1 = 0;
                 if (p.dbg & 8) {
                 } else if (key0 < kl0) {
-                    kr0 = inkx_row<Q8>(kb + (kt + key0) * p.nbk1);
-                    vr0 = inkx_row<Q8>(vb + (kt + key0) * p.nbv1);
+                    kr0 = inkx_row<Q8>(kp0);
+                    vr0 = inkx_row<Q8>(vp0);
                 }
                 if (key0 + 1 < kl0) {
-                    kr1 = inkx_row<Q8>(kb + (kt + key0 + 1) * p.nbk1);
-                    vr1 = inkx_row<Q8>(vb + (kt + key0 + 1) * p.nbv1);
+                    kr1 = inkx_row<Q8>(kp0 + p.nbk1);
+                    vr1 = inkx_row<Q8>(vp0 + p.nbv1);
                 }
                 const uint32_t ko0 = (key0 / 8) * 256 + (key0 % 8) * 32;
 #pragma unroll
@@ -162,26 +194,26 @@ template <bool Q8> struct inkx_kernel {
             if (!active) {
                 continue;
             }
-            // mask of the 8 query rows x 16 keys
-            simd<float, 8 * 16> mk;
+            // mask of the 8 query rows x 16 keys: one branch for the tile, not one per row
+            simd<sycl::half, 8 * 16> mk;  // half: 8 registers, not 16 (the loop spilled)
+            if (p.dbg & 4) {
+                mk = 0.0f;
+            } else if (kt + 16 <= p.n_kv) {
 #pragma unroll
-            for (int q = 0; q < 8; ++q) {
-                const int64_t      iq = active ? q0 + (q < nq ? q : nq - 1) : 0;
-                const sycl::half * mr = p.mask + iq * p.mask_nb1 + (is % p.mask_ne3) * p.mask_nb3 + kt;
-                simd<sycl::half, 16> mh;
-                if (p.dbg & 4) {
-                    mh = 0.0f;
-                } else if (kt + 16 <= p.n_kv) {
-                    mh = block_load<sycl::half, 16>(mr);
-                } else {
-                    simd<uint32_t, 16> off(0, 2);
-                    simd_mask<16>      in = simd<int, 16>(0, 1) < (int) (p.n_kv - kt);
-                    mh = gather<sycl::half, 16>(mr, off, in);
-                    mh.merge(simd<sycl::half, 16>(-INFINITY), !in);
+                for (int q = 0; q < 8; ++q) {
+                    mk.template select<16, 1>(q * 16) = block_load<sycl::half, 16>(mrow[q] + kt);
                 }
-                mk.template select<16, 1>(q * 16) = mh;
+            } else {
+                simd<uint32_t, 16> off(0, 2);
+                simd_mask<16>      in = simd<int, 16>(0, 1) < (int) (p.n_kv - kt);
+#pragma unroll
+                for (int q = 0; q < 8; ++q) {
+                    simd<sycl::half, 16> mh = gather<sycl::half, 16>(mrow[q] + kt, off, in);
+                    mh.merge(simd<sycl::half, 16>(-INFINITY), !in);
+                    mk.template select<16, 1>(q * 16) = mh;
+                }
             }
-            if (!(mk > -INFINITY).any()) {
+            if (!(mk > (sycl::half) -INFINITY).any()) {
                 continue;
             }
             // S^T = K . Q^T for keys kt..kt+7 and kt+8..kt+15
@@ -204,19 +236,38 @@ template <bool Q8> struct inkx_kernel {
             for (int q = 0; q < 8; ++q) {
                 sc.template select<8, 1>(q * 16)     = st0.template select<8, 8>(q);
                 sc.template select<8, 1>(q * 16 + 8) = st1.template select<8, 8>(q);
-                const int64_t   qq   = active ? qq0 + (q < nq ? q : nq - 1) : is * p.n_q;
-                const int32_t * ir   = p.idx + qq * p.idx_nb1 + kt;
-                simd<int32_t, 16> bins = 0;
-                simd_mask<16>   inr = simd<int, 16>(0, 1) < (int) kl;
-                simd<float, 16> bias = 0.0f;
-                if (!(p.dbg & 2)) {
-                bins.merge(gather<int32_t, 16>(ir, simd<uint32_t, 16>(0, 4), inr), inr);
-                const float * tr = p.table + (qq * p.H + hh) * p.n_bins;
-                bias = gather<float, 16>(tr, simd<uint32_t, 16>(bins) * 4u);
+            }
+            if (!(p.dbg & 2)) {
+                simd<int32_t, 8 * 16> bins = 0;
+                if (p.idx_al && kl == 16) {
+#pragma unroll
+                    for (int q = 0; q < 8; ++q) {
+                        bins.template select<16, 1>(q * 16) = block_load<int32_t, 16>(irow[q] + kt, overaligned_tag<64>{});
+                    }
+                } else {
+                    simd_mask<16> inr = simd<int, 16>(0, 1) < (int) kl;
+#pragma unroll
+                    for (int q = 0; q < 8; ++q) {
+                        simd<int32_t, 16> b = 0;
+                        b.merge(gather<int32_t, 16>(irow[q] + kt, simd<uint32_t, 16>(0, 4), inr), inr);
+                        bins.template select<16, 1>(q * 16) = b;
+                    }
                 }
-                simd<float, 16> row  = sc.template select<16, 1>(q * 16) + mk.template select<16, 1>(q * 16) + bias;
-                row.merge(simd<float, 16>(-INFINITY), simd<float, 16>(mk.template select<16, 1>(q * 16)) == -INFINITY);
-                sc.template select<16, 1>(q * 16) = row;
+                if ((bins == far_bin).all()) {
+                    // all far (the distant keys of the full-attention layers): no dependent gathers
+                    sc += tex.template replicate_vs_w_hs<8, 1, 16, 0>(0);
+                } else {
+#pragma unroll
+                    for (int q = 0; q < 8; ++q) {
+                        sc.template select<16, 1>(q * 16) +=
+                            gather<float, 16>(trow[q], simd<uint32_t, 16>(bins.template select<16, 1>(q * 16)) * 4u);
+                    }
+                }
+            }
+            {
+                simd<float, 8 * 16> mf = mk;
+                sc += mf;
+                sc.merge(simd<float, 8 * 16>(-INFINITY), mf == -INFINITY);
             }
             // online softmax per query row
             simd<float, 8> mt;
@@ -241,10 +292,13 @@ template <bool Q8> struct inkx_kernel {
             L = L * corr + ls;
             M = mn;
             // O *= corr per row: O chunks are [8 q][8 d]
-            simd<float, 64> cr = corr.template replicate_vs_w_hs<8, 1, 8, 0>(0);
+            // [a770] the running maxima settle after the first keys: skip the 16 multiplies when no row changed
+            if (!(corr == 1.0f).all()) {
+                simd<float, 64> cr = corr.template replicate_vs_w_hs<8, 1, 8, 0>(0);
 #pragma unroll
-            for (int c = 0; c < 16; ++c) {
-                O.template select<64, 1>(c * 64) *= cr;
+                for (int c = 0; c < 16; ++c) {
+                    O.template select<64, 1>(c * 64) *= cr;
+                }
             }
             // P . V
             simd<sycl::half, 128> ph = sc;  // A: [8 q][16 keys]
@@ -432,6 +486,7 @@ bool ggml_sycl_fattn_ink_xmx(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
     p.nbv1 = V->nb[1]; p.nbv2 = V->nb[2]; p.nbv3 = V->ne[3] == 1 ? 0 : V->nb[3];
     p.mask_nb1 = mask->nb[1] / 2; p.mask_nb3 = mask->nb[3] / 2; p.mask_ne3 = mask->ne[3];
     p.idx_nb1 = idx->nb[1] / 4; p.dst_nb1 = dst->nb[1] / 4;
+    p.idx_al = idx->nb[1] % 64 == 0 && (uintptr_t) idx->data % 64 == 0;
     memcpy(&p.scale, (const float *) dst->op_params + 0, sizeof(float));
     p.n_qb = (int) ((p.n_q + 7) / 8);
     const int    n_wq = (p.n_qb + WT - 1) / WT;

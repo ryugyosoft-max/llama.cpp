@@ -1020,16 +1020,17 @@ static void grouped_dequant_gemm_launch(const char * src0_dd, const size_t exper
                                         const ggml_sycl_grouped_gemm_tile * tiles_ptr, const typename S::tsb * packed,
                                         float * dst, const int M, const int Npad, const int K, const int64_t n_tiles,
                                         const int64_t groups_m, dpct::queue_ptr stream,
-                                        ggml_sycl_grouped_gemm_rows dst_rows = {}) {
+                                        ggml_sycl_grouped_gemm_rows dst_rows = {}, bool tiled_b = false) {
     if constexpr (fg_esimd_combo<S>() && ggml_sycl_grouped_gemm_esimd_has<block_q_t>) {
         // the register-operand ESIMD kernel, either weight layout: no SLM A image (GGML_SYCL_MMID_ESIMD)
         if (ggml_sycl_grouped_gemm_esimd_enabled() &&
             ggml_sycl_grouped_gemm_esimd<block_q_t, typename S::tsb, S::SG>(src0_dd, expert_stride, tiles_ptr, packed,
                                                                             dst, M, Npad, K, dst_rows, reordered,
-                                                                            n_tiles, stream)) {
+                                                                            n_tiles, stream, tiled_b)) {
             return;
         }
     }
+    GGML_ASSERT(!tiled_b && "a tiled B is only read by the ESIMD kernel");
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<typename S::tsa, 1> tile_a(FG_KSPLIT * S::SG_ROWS * FG_BK, cgh);
         sycl::local_accessor<float, 1>          tile_c(FG_KSPLIT * S::SG_ROWS * S::BN, cgh);
@@ -1433,6 +1434,18 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
         typename S::tsb * packed = packed_b.get();
         using E = typename S::EB;
         constexpr int V = S::VNNI;
+        int tmode = 0;
+        if constexpr (fg_esimd_combo<S>() && V == 2) {
+            fg_visit_type(src0_type, reordered, [&](auto tag) {
+                using T = decltype(tag);
+                if constexpr (ggml_sycl_grouped_gemm_esimd_has<typename T::type>) {
+                    tmode = ggml_sycl_grouped_gemm_esimd_tiled_b<typename T::type, S::SG>(
+                        (const char *) src0_base, expert_stride, (int) M, (int) K, reordered, packed, Npad);
+                }
+            });
+        }
+        const bool tiled = tmode > 0, kperm = tmode == 2;
+        const int nstep_b = (int) (K / 32);
         stream->parallel_for(sycl::range<1>((size_t) Npad * (K / V)), [=](sycl::id<1> id) {
             const size_t idx = id[0];
             const int kq = idx / Npad;
@@ -1442,13 +1455,25 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
             typename S::tsb vals[V] = {};
             if (row < tile.n1) {
                 const mmid_row_mapping mapping = src1.map[row];
-                const float * in = (const float *) (src1.base + (mapping.i1 % src1.ne1) * src1.nb1 + mapping.i2 * src1.nb2) + V * kq;
+                const float * in = (const float *) (src1.base + (mapping.i1 % src1.ne1) * src1.nb1 + mapping.i2 * src1.nb2);
+                // the two k of this pair: 2kq, 2kq + 1, or with kperm (k step of 16 pairs, half h, b) k = 8e + b
+                const int kp = kq % 16;
+                const int k0 = kperm ? (kq - kp) * 2 + (kp / 8) * 16 + kp % 8 : V * kq;
+                const int ks = kperm ? 8 : 1;
 #pragma unroll
                 for (int v = 0; v < V; ++v) {
-                    vals[v] = E::cvt(in[v]);
+                    vals[v] = E::cvt(in[k0 + v * ks]);
                 }
             }
-            typename S::tsb * out = packed + ((size_t) kq * Npad + n) * V;
+            size_t o;
+            if (tiled) {
+                // [tile][k step][column tile of SG][16 k pairs][SG]
+                const int t = n / S::BN, c = n - t * S::BN;
+                o = ((((size_t) t * nstep_b + kq / 16) * (S::BN / S::SG) + c / S::SG) * 16 + kq % 16) * S::SG + c % S::SG;
+            } else {
+                o = (size_t) kq * Npad + n;
+            }
+            typename S::tsb * out = packed + o * V;
 #pragma unroll
             for (int v = 0; v < V; ++v) {
                 out[v] = vals[v];
@@ -1458,7 +1483,7 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
         return fg_visit_type(src0_type, reordered, [&](auto tag) {
             using T = decltype(tag);
             grouped_dequant_gemm_launch<S, typename T::type, T::reordered>((const char *) src0_base, expert_stride,
-                tile_ptr, packed, (float *) dst.base, (int) M, Npad, (int) K, max_tiles, groups_m, stream, dst);
+                tile_ptr, packed, (float *) dst.base, (int) M, Npad, (int) K, max_tiles, groups_m, stream, dst, tiled);
         });
     }
 }

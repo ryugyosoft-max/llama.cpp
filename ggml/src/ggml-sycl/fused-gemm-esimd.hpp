@@ -21,13 +21,22 @@ constexpr bool ggml_sycl_grouped_gemm_esimd_has = std::is_same_v<block_q_t, bloc
                                                   std::is_same_v<block_q_t, block_q5_K> ||
                                                   std::is_same_v<block_q_t, block_q6_K> ||
                                                   std::is_same_v<block_q_t, block_nvfp4> ||  // [a770]
-                                                  std::is_same_v<block_q_t, block_iq2_s>;
+                                                  std::is_same_v<block_q_t, block_iq2_s> ||
+                                                  std::is_same_v<block_q_t, block_iq2_xxs> ||  // [a770]
+                                                  std::is_same_v<block_q_t, block_iq2_xs>;
 
 template <typename block_q_t, typename T, int NW>
 bool ggml_sycl_grouped_gemm_esimd(const char * src0_dd, size_t expert_stride, const ggml_sycl_grouped_gemm_tile * tiles,
                                   const T * packed, float * dst, int M, int Npad, int K,
                                   const ggml_sycl_grouped_gemm_rows & dst_rows, bool reordered, int64_t n_tiles,
-                                  dpct::queue_ptr stream);
+                                  dpct::queue_ptr stream, bool tiled_b = false);
+
+// [a770] true when the kernel above runs for these shapes with B packed tiled: per tile, per 32-value k step, per
+// NW-column dpas operand 16 x NW contiguous dwords (archs without 2D block loads; GGML_SYCL_GG_TILED_B=0 off)
+// 0: no, 1: tiled, 2: tiled with the k order of each 16-value half permuted (position 2b + e holds k = 8e + b)
+template <typename block_q_t, int NW>
+int ggml_sycl_grouped_gemm_esimd_tiled_b(const char * src0_dd, size_t expert_stride, int M, int K, bool reordered,
+                                          const void * packed, int Npad);
 
 // GGML_SYCL_MMID_ESIMD: 1 (default) takes the ESIMD kernel above where it applies, 0 never does
 bool ggml_sycl_grouped_gemm_esimd_enabled();

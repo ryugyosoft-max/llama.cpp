@@ -3,14 +3,17 @@
 // that the intermediates are not used outside the chain; on any mismatch it returns -1 and the graph runs unfused.
 //
 // GGML_SYCL_INK_FUSE (bit mask, default all but 32: the one-work-group depth mix is slower than the unfused ops in a SYCL graph): 1 SITU, 2 expert scale, 4 expert sum, 8 router, 16 loop control,
-// 32 depth mix, 64 short conv, 128 clip, 256 loop control input, 512 whole loop control
+// 32 depth mix, 64 short conv, 128 clip, 256 loop control input, 512 whole loop control, 4096 relative-bias table - sink,
+// 8192 depth mix of prompt batches only (16+ tokens), 16384 SITU computed by the next NVFP4 expert mat-vec
 
 #include "ink-fuse.hpp"
 #include "ink-chain.hpp"
+#include "nvfp4-mmvq.hpp"
 #include "common.hpp"
 #include "ggml-impl.h"
 
 #include <cmath>
+#include <vector>
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 // [a770] kernel properties: built for 256 registers, like the chain kernels next to it
@@ -332,9 +335,9 @@ static int ink_fuse_scale_situ(ggml_backend_sycl_context & ctx, ggml_cgraph * g,
     }
     const float ib = ink_scale_of(n[0]), b = ink_scale_of(n[2]), il = ink_scale_of(n[5]), l = ink_scale_of(n[7]);
 
-    {   // the next node an NVFP4 expert mat-vec of the result alone: it computes the SITU itself (GGML_SYCL_INK_FUSE bit 4096)
+    {   // the next node an NVFP4 expert mat-vec of the result alone: it computes the SITU itself (GGML_SYCL_INK_FUSE bit 16384)
         int ix2[13];
-        if ((ink_mask() & 4096) && ink_collect(g, i, 13, ix2) == 13 && ggml_node_get_use_count(g, ix[11]) == 1 &&
+        if ((ink_mask() & 16384) && ink_collect(g, i, 13, ix2) == 13 && ggml_node_get_use_count(g, ix[11]) == 1 &&
             !(n[8]->flags & GGML_TENSOR_FLAG_OUTPUT)) {
             const ggml_tensor * mm2 = g->nodes[ix2[12]];
             // a chain kernel took its pointers at the start of the compute: the result cannot move any more
@@ -712,7 +715,7 @@ static int ink_fuse_control(ggml_backend_sycl_context & ctx, ggml_cgraph * g, in
 // 6. depth mix (inkling2 graph::mix): states = [S; rms_norm(cur)] (S: earlier normalized blocks, optional),
 //    scores = softmax(states^T q / sqrt(n_embd)) over the states, out[j, :, t] = sum_i scores[i, j] states[i]
 //    RMS_NORM(cur) [CONCAT(S, .)] [REPEAT(q)] MUL_MAT(states, q) SOFT_MAX CONT(transpose(states)) MUL_MAT(sm, .)
-static int ink_fuse_mix(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i) {
+static int ink_fuse_mix(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i, bool prompt_only) {
     int ix[7];
     const int nf = ink_collect(g, i, 7, ix);
     if (nf < 5) {
@@ -770,6 +773,9 @@ static int ink_fuse_mix(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i)
     const int64_t       nt   = states->ne[2];
     const int64_t       nkb  = S ? S->ne[1] : 0;
     const int64_t       nq   = q->ne[1];
+    if (prompt_only && nt < 16) {
+        return -1;
+    }
     float               eps, smscale, smbias;
     memcpy(&eps, rn->op_params, sizeof(float));
     memcpy(&smscale, sm->op_params, sizeof(float));
@@ -945,6 +951,61 @@ static int ink_fuse_conv(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i
     const int64_t xs1 = x->nb[1] / 4, xs2 = x->nb[2] / 4;
     const float   s   = ink_scale_of(sc);
     const int     ncv = (int) nc;
+    if (T >= 16 && C * T * S < INT32_MAX && xs1 * C < INT32_MAX) {
+        // [a770] prompt batches: x is time-major per channel and the output channel-major, so one of the two sides
+        // was a stride-1027 gather per work-item (5x the bandwidth time). A work-group stages 32 channels x 64
+        // tokens (+ the taps before) of x in SLM with reads along time, then writes along the channels.
+        constexpr int CB = 32, TB = 64, WG = 256, XW = TB + 7;
+        const int     Ci = (int) C, Ti = (int) T, xs1i = (int) xs1;
+        const int64_t ncb = (C + CB - 1) / CB, ntb = (T + TB - 1) / TB;
+        const int     xlen = (int) x->ne[0];
+        ctx.stream()->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<float, 1> sx(sycl::range<1>(CB * XW), cgh);
+            cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>((size_t) (ncb * ntb * S) * WG), sycl::range<1>(WG)),
+                             [=](sycl::nd_item<1> it) {
+                const int g   = (int) it.get_group(0);
+                const int cb  = g % (int) ncb;
+                const int tb  = (g / (int) ncb) % (int) ntb;
+                const int sq  = g / (int) (ncb * ntb);
+                const int c0  = cb * CB, t0 = tb * TB;
+                const int tid = (int) it.get_local_id(0);
+                const int nx  = TB + ncv - 1;
+                const float * xs = xp + (size_t) sq * xs2;
+                for (int e = tid; e < CB * nx; e += WG) {
+                    const int cl = e / nx, j = e - cl * nx;
+                    const int c = c0 + cl, t = t0 + j;
+                    sx[cl * XW + j] = c < Ci && t < xlen ? xs[c * xs1i + t] : 0.0f;
+                }
+                sycl::group_barrier(it.get_group());
+                const int cl = tid % CB, c = c0 + cl;
+                if (c >= Ci) {
+                    return;
+                }
+                float wv[8];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    wv[k] = k < ncv ? wp[c * ncv + k] : 0.0f;
+                }
+                for (int tt = tid / CB; tt < TB; tt += WG / CB) {
+                    const int t = t0 + tt;
+                    if (t >= Ti) {
+                        break;
+                    }
+                    float a = 0.0f;
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        if (k < ncv) {
+                            a += sx[cl * XW + tt + k] * wv[k];
+                        }
+                    }
+                    const size_t o_i = (size_t) c + (size_t) Ci * ((size_t) t + (size_t) Ti * sq);
+                    op[o_i] = (cp[o_i] + a) * s;
+                }
+            });
+        });
+        o.finish(ctx);
+        return ix[2];
+    }
     ctx.stream()->parallel_for(sycl::range<1>(C * T * S), [=](sycl::id<1> id) {
         const int64_t c  = (int) id[0] % (int) C;
         const int64_t r  = (int) id[0] / (int) C;
@@ -1323,6 +1384,69 @@ void ggml_sycl_ink_control_multi(sycl::queue & q, const ggml_sycl_ink_control * 
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// 4096. relative-bias table minus the sink logit: MUL_MAT(bias [16, M], R [16, H, T]) [MUL_MAT(sink proj)] SUB(., sinks
+//       [1, H, T]); the sink projection the graph orders between the two runs first, unfused
+static int ink_fuse_rel_table(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
+                              bool (*compute)(ggml_backend_sycl_context &, ggml_tensor *)) {
+    int ix[3];
+    const int n = ink_collect(g, i, 3, ix);
+    if (n < 2) {
+        return -1;
+    }
+    const ggml_tensor * mm  = g->nodes[ix[0]];
+    if (mm->op != GGML_OP_MUL_MAT || mm->src[0]->ne[0] != 16 || mm->type != GGML_TYPE_F32) {
+        return -1;
+    }
+    int           last = 1;
+    ggml_tensor * mid  = nullptr;
+    if (g->nodes[ix[1]]->op != GGML_OP_SUB) {
+        if (n < 3 || g->nodes[ix[2]]->op != GGML_OP_SUB) {
+            return -1;
+        }
+        mid  = g->nodes[ix[1]];
+        last = 2;
+    }
+    ggml_tensor *       sub = g->nodes[ix[last]];
+    const ggml_tensor * sk  = sub->src[1];
+    if (sub->src[0] != mm || sub->type != GGML_TYPE_F32 || !ggml_is_contiguous(sub) || !ggml_are_same_shape(mm, sub) ||
+        sub->ne[2] < 16 || !ink_uses_inside(g, ix[0], ix, last + 1)) {  // prompt batches only: decode has chain kernels
+        return -1;
+    }
+    // the middle node must not read the table, and must not be overwritten by the fused output
+    if (mid && (mid->op != GGML_OP_MUL_MAT || mid->src[0] == mm || mid->src[1] == mm || ink_overlap(sub, mid) ||
+                ink_overlap(sub, mid->src[0]) || ink_overlap(sub, mid->src[1]))) {
+        return -1;
+    }
+    if (sk == mm || ink_overlap(sub, mm->src[0]) || ink_overlap(sub, mm->src[1]) || ink_overlap(sub, sk) ||
+        !ggml_sycl_f32_k16_rows(*ctx.stream(), mm->src[0], mm->src[1], sk, nullptr)) {
+        return -1;
+    }
+    // the sink projection runs before the table here, so where the allocator placed its output over an input of
+    // the table (whose last use was the table) it goes to a pool buffer instead; it has no other user then
+    ggml_sycl_pool_alloc<char> mid_tmp(ctx.pool());
+    ggml_tensor                sk_tmp = *sk;
+    if (mid && (ink_overlap(mid, mm->src[0]) || ink_overlap(mid, mm->src[1]))) {
+        if (!ink_uses_inside(g, ix[1], ix, last + 1) || sk->view_src != mid) {
+            GGML_ABORT("ggml-sycl: fused relative-bias table: the sink projection overlaps the table inputs");
+        }
+        void * orig = mid->data;
+        mid->data   = mid_tmp.alloc(ggml_nbytes(mid));
+        sk_tmp.data = (char *) mid->data + ((const char *) sk->data - (const char *) orig);
+        const bool ok = compute(ctx, mid);
+        mid->data   = orig;
+        if (!ok) {
+            GGML_ABORT("ggml-sycl: the sink projection before a fused relative-bias table failed");
+        }
+    } else if (mid && !compute(ctx, mid)) {
+        GGML_ABORT("ggml-sycl: the sink projection before a fused relative-bias table failed");
+    }
+    if (!ggml_sycl_f32_k16_rows(*ctx.stream(), mm->src[0], mm->src[1], &sk_tmp, (float *) sub->data)) {
+        GGML_ABORT("ggml-sycl: fused relative-bias table: shapes not covered");
+    }
+    return ix[last];
+}
+
 int ggml_sycl_ink_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
                        bool (*compute)(ggml_backend_sycl_context &, ggml_tensor *)) {
     const int           m    = ink_mask();
@@ -1335,8 +1459,8 @@ int ggml_sycl_ink_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
             }
             break;
         case GGML_OP_RMS_NORM:
-            if (m & 32) {
-                r = ink_fuse_mix(ctx, g, i);
+            if (m & (32 | 8192)) {
+                r = ink_fuse_mix(ctx, g, i, !(m & 32));
             }
             break;
         case GGML_OP_SSM_CONV:
@@ -1374,6 +1498,11 @@ int ggml_sycl_ink_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
             }
             if (r < 0 && (m & 128)) {
                 r = ink_fuse_clip(ctx, g, i);
+            }
+            break;
+        case GGML_OP_MUL_MAT:
+            if (m & 4096) {
+                r = ink_fuse_rel_table(ctx, g, i, compute);
             }
             break;
         case GGML_OP_UNARY:

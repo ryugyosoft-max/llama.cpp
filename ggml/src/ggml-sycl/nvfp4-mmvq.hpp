@@ -13,6 +13,11 @@ bool ggml_sycl_f32_gemv(ggml_backend_sycl_context & ctx, const ggml_tensor * src
 bool ggml_sycl_f32_small_mm(ggml_backend_sycl_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                             ggml_tensor * dst);
 
+// [a770] y = src0^T src1 (- sub, broadcast over the rows) for K = 16 and one src0 matrix of at most 2048 rows, y
+// contiguous; false when it does not apply (y == nullptr: only the check)
+bool ggml_sycl_f32_k16_rows(sycl::queue & q, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * sub,
+                            float * y);
+
 // [a770] IQ3_XXS expert mat-vec for a few tokens; false when the shapes do not fit
 bool ggml_sycl_iq3xxs_mmvq_id(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 bool ggml_sycl_iq3xxs_mmvq_id_slm(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
