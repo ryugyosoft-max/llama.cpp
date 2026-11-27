@@ -816,7 +816,7 @@ static int ink_fuse_ctrl_in(ggml_backend_sycl_context & ctx, ggml_cgraph * g, in
 //     CONCAT(cur, msg) RMS_NORM MUL_MAT(down) MUL_MAT(forget) TANH MUL(., cur) SUB(cur, .) MUL_MAT(gain) TANH MUL(., msg) ADD
 //     k1: g[r] = down[r] . [rms_norm(cur); rms_norm(msg)]  (one work-group per rank row)
 //     k2: out[d] = cur[d] - tanh(forget[d] . g) cur[d] + tanh(gain[d] . g) msg[d]  (one work-item per dim)
-static int ink_fuse_control_all(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i) {
+static int ink_fuse_control_all(ggml_backend_sycl_context * ctxp, const ggml_cgraph * g, int i) {
     int ix[11];
     if (ink_collect(g, i, 11, ix) != 11) {
         return -1;
@@ -864,6 +864,10 @@ static int ink_fuse_control_all(ggml_backend_sycl_context & ctx, ggml_cgraph * g
             return -1;
         }
     }
+    if (ctxp == nullptr) {
+        return ix[10];  // match only
+    }
+    ggml_backend_sycl_context & ctx = *ctxp;
     float eps;
     memcpy(&eps, rn->op_params, sizeof(float));
     ggml_sycl_pool_alloc<float> gbuf(ctx.pool(), (size_t) R * T);
@@ -957,7 +961,7 @@ int ggml_sycl_ink_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
             break;
         case GGML_OP_CONCAT:
             if (m & 512) {
-                r = ink_fuse_control_all(ctx, g, i);
+                r = ink_fuse_control_all(&ctx, g, i);
             }
             if (r < 0 && (m & 256)) {
                 r = ink_fuse_ctrl_in(ctx, g, i);
@@ -987,4 +991,12 @@ int ggml_sycl_ink_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
             break;
     }
     return r;
+}
+
+// the last node of a fused chain that the decode megakernel (ink-vm.cpp) leaves to this file, or -1
+int ggml_sycl_ink_fuse_span(const ggml_cgraph * g, int i) {
+    if ((ink_mask() & 512) && g->nodes[i]->op == GGML_OP_CONCAT) {
+        return ink_fuse_control_all(nullptr, g, i);
+    }
+    return -1;
 }

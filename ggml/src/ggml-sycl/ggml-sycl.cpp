@@ -11,6 +11,7 @@
 //
 
 #include <algorithm>
+#include <functional>
 #include <map>
 #include <chrono>
 #include <array>
@@ -6874,6 +6875,33 @@ static void ggml_sycl_hop_report(const ggml_cgraph * cgraph) {
     g_hop_acc.clear();
 }
 
+// [a770] GGML_SYCL_GRAPH_STATS=1: SYCL graph commands per op label while recording
+static std::function<size_t()> g_rec_count;
+static void ggml_sycl_rec_stats(const std::string & next_label, bool end) {
+    static std::map<std::string, std::pair<long, long>> acc;  // label -> (commands, nodes)
+    static std::string prev;
+    static size_t      last = 0;
+    if (!g_rec_count) return;
+    const size_t now = g_rec_count();
+    if (!prev.empty()) {
+        acc[prev].first += (long) (now - last);
+        acc[prev].second++;
+    }
+    last = now;
+    prev = next_label;
+    if (end) {
+        std::vector<std::pair<long, std::string>> v;
+        for (auto & kv : acc) v.push_back({ kv.second.first, kv.first });
+        std::sort(v.rbegin(), v.rend());
+        for (auto & e : v) {
+            fprintf(stderr, "sycl-graph:   %-36s %5ld commands, %5ld nodes\n", e.second.c_str(), e.first, acc[e.second].second);
+        }
+        acc.clear();
+        prev.clear();
+        last = 0;
+    }
+}
+
 static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * sycl_ctx, ggml_cgraph * cgraph) {
     ggml_sycl_conv_window_match conv_window;
     const bool tl_on = g_tl.on && sycl_timeline::decode_sized(cgraph);
@@ -6889,11 +6917,27 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
-        if (ggml_sycl_vm_node(*sycl_ctx, cgraph, i) >= 0) {
-            continue;
+        if (ggml_sycl_vm_active() && cgraph->nodes[i]) {
+            // [a770] a megakernel stretch starts here (or the node belongs to one that ran)
+            const int vm_first = ggml_sycl_vm_first(cgraph, i);
+            if (vm_first >= 0) {
+                if (vm_first == 1) {
+                    if (tl_on) {
+                        g_tl.stamp(*sycl_ctx->stream(), "VM stretch");
+                    }
+                    if (g_rec_count) {
+                        ggml_sycl_rec_stats("VM stretch", false);
+                    }
+                    ggml_sycl_vm_node(*sycl_ctx, cgraph, i, ggml_sycl_compute_forward);
+                }
+                continue;
+            }
         }
         if (tl_on) {
             g_tl.stamp(*sycl_ctx->stream(), sycl_timeline::label(node));
+        }
+        if (g_rec_count) {
+            ggml_sycl_rec_stats(sycl_timeline::label(node), false);
         }
         {  // [a770] GGML_SYCL_OP_INVENTORY=1: every compute node of decode graphs, with types, shapes and params
             static const bool inv = getenv("GGML_SYCL_OP_INVENTORY") != nullptr;
@@ -7095,6 +7139,9 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
     if (tl_on) {
         g_tl.stamp(*sycl_ctx->stream(), "END");
         g_tl.collect(*sycl_ctx->stream());
+    }
+    if (g_rec_count) {
+        ggml_sycl_rec_stats("", true);
     }
     ggml_sycl_hop_report(cgraph);
 }
@@ -7347,6 +7394,10 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
         if (drain) {
             static_cast<ggml_backend_sycl_context *>(backend->context)->stream()->wait();
         }
+        static const bool vm_prof = getenv("GGML_SYCL_VM_PROF") != nullptr;
+        if (vm_prof && sycl_timeline::decode_sized(cgraph)) {
+            ggml_sycl_vm_prof_collect(*static_cast<ggml_backend_sycl_context *>(backend->context));
+        }
         return r;
     }
     auto *     sycl_ctx = static_cast<ggml_backend_sycl_context *>(backend->context);
@@ -7446,7 +7497,11 @@ static ggml_status ggml_backend_sycl_graph_compute_inner(ggml_backend_t backend,
                 sycl_ex::command_graph model_sycl_graph(*(sycl_ctx->stream()), {sycl_ex::property::graph::assume_buffer_outlives_graph{}});
 
                 model_sycl_graph.begin_recording(*(sycl_ctx->stream()));
+                if (getenv("GGML_SYCL_GRAPH_STATS") && sycl_timeline::decode_sized(cgraph)) {
+                    g_rec_count = [&]() { return model_sycl_graph.get_nodes().size(); };
+                }
                 ggml_backend_sycl_graph_compute_impl(sycl_ctx, cgraph);
+                g_rec_count = nullptr;
                 model_sycl_graph.end_recording();
                 if (getenv("GGML_SYCL_GRAPH_STATS")) {  // [a770] commands per recorded graph
                     fprintf(stderr, "sycl-graph: recorded %zu commands for %d ggml nodes\n",
