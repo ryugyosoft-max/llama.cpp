@@ -75,13 +75,24 @@ template <bool Q8> ESIMD_INLINE esimd::simd<uint32_t, 64> inkx_row(const char * 
     }
 }
 
-template <bool Q8> struct inkx_kernel {
+// [a770] SD (split D): two threads a query block, each with half of O (64 dims, 64 registers instead of 128): Q^T
+// fits in the freed registers, so the work-group's SLM is the 8 KB K/V tile alone and 4 work-groups of 16 threads
+// fit an Xe-core (the Q slots made it 24 KB: about 1.5 threads an XVE, too few to hide a tile's latency). QK and the
+// softmax are done by both threads of a block; threads 0..7 stage the K rows, 8..15 the V rows.
+#ifndef INKX_KD
+#define INKX_KD 2
+#endif
+template <bool Q8, bool SD = false> struct inkx_kernel {
     inkx_params p;
+    static constexpr int DO = SD ? D / 2 : D;  // dims of O in this thread
+    static constexpr int NC = DO / 8;          // its [8 q][8 d] chunks
 
     void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
         using namespace esimd;
-        slm_init<2 * TILE_B + WT * 2048>();
-        const int     lt  = (int) it.get_local_id(0);  // thread in the work-group
+        slm_init<SD ? 2 * TILE_B : 2 * TILE_B + WT * 2048>();
+        const int     lid = (int) it.get_local_id(0);
+        const int     lt  = SD ? lid % WT : lid;      // query block in the work-group
+        const int     dh  = SD ? lid / WT : 0;        // half of D
         const int     ch  = (int) (it.get_group(0) / p.n_wg);
         const int64_t wg  = it.get_group(0) % p.n_wg;
         const int     hh  = (int) (wg % p.H);
@@ -105,8 +116,9 @@ template <bool Q8> struct inkx_kernel {
             qh.template select<D, 1>(n * D) = qf * p.scale;
         }
         simd<uint32_t, 8 * 64> qd = qh.template bit_cast_view<uint32_t>();  // [n][64 dword pairs]
-        // [s][kp][n] in this thread's SLM slot (keeps 64 GRFs free for the inner loop)
+        // [s][kp][n] in this thread's SLM slot (keeps 64 GRFs free for the inner loop); SD: in registers
         const uint32_t qslm = 2 * TILE_B + lt * 2048;
+        simd<uint32_t, SD ? 512 : 64> qreg;
 #pragma unroll
         for (int s = 0; s < 8; ++s) {
             simd<uint32_t, 64> t;
@@ -114,10 +126,14 @@ template <bool Q8> struct inkx_kernel {
             for (int kp = 0; kp < 8; ++kp) {
                 t.template select<8, 1>(kp * 8) = qd.template select<8, 64>(8 * s + kp);
             }
-            slm_block_store<uint32_t, 64>(qslm + s * 256, t);
+            if constexpr (SD) {
+                qreg.template select<64, 1>(s * 64) = t;
+            } else {
+                slm_block_store<uint32_t, 64>(qslm + s * 256, t);
+            }
         }
 
-        simd<float, 8 * D> O = 0.0f;  // [q][d]... kept as 16 chunks of [8 q][8 d]
+        simd<float, 8 * DO> O = 0.0f;  // [q][d]... kept as NC chunks of [8 q][8 d]
         simd<float, 8>     M = -INFINITY;
         simd<float, 8>     L = 0.0f;
 
@@ -158,6 +174,7 @@ template <bool Q8> struct inkx_kernel {
         // a 64-bit multiply per row and tile
         const char * kp0 = kb + (kt_lo + lt * 2) * p.nbk1;
         const char * vp0 = vb + (kt_lo + lt * 2) * p.nbv1;
+        const bool   do_k = !SD || dh == 0, do_v = !SD || dh == 1;
         const int64_t kstep = 16 * p.nbk1, vstep = 16 * p.nbv1;
         for (int64_t kt = kt_lo; kt < kt_hi; kt += 16, kp0 += kstep, vp0 += vstep) {
             const int64_t kl0 = p.n_kv - kt < 16 ? p.n_kv - kt : 16;
@@ -170,19 +187,30 @@ template <bool Q8> struct inkx_kernel {
                 simd<uint32_t, 64> kr0 = 0, kr1 = 0, vr0 = 0, vr1 = 0;
                 if (p.dbg & 8) {
                 } else if (key0 < kl0) {
-                    kr0 = inkx_row<Q8>(kp0);
-                    vr0 = inkx_row<Q8>(vp0);
+                    if (do_k) {
+                        kr0 = inkx_row<Q8>(kp0);
+                    }
+                    if (do_v) {
+                        vr0 = inkx_row<Q8>(vp0);
+                    }
                 }
                 if (key0 + 1 < kl0) {
-                    kr1 = inkx_row<Q8>(kp0 + p.nbk1);
-                    vr1 = inkx_row<Q8>(vp0 + p.nbv1);
+                    if (do_k) {
+                        kr1 = inkx_row<Q8>(kp0 + p.nbk1);
+                    }
+                    if (do_v) {
+                        vr1 = inkx_row<Q8>(vp0 + p.nbv1);
+                    }
                 }
                 const uint32_t ko0 = (key0 / 8) * 256 + (key0 % 8) * 32;
+                if (do_k) {
 #pragma unroll
                 for (int s = 0; s < 8; ++s) {
                     slm_block_store<uint32_t, 8>(s * 512 + ko0, kr0.template select<8, 1>(s * 8));
                     slm_block_store<uint32_t, 8>(s * 512 + ko0 + 32, kr1.template select<8, 1>(s * 8));
                 }
+                }
+                if (do_v) {
                 simd<sycl::half, 128> v0 = vr0.template bit_cast_view<sycl::half>();
                 simd<sycl::half, 128> v1 = vr1.template bit_cast_view<sycl::half>();
                 simd<sycl::half, 256> vi;
@@ -192,6 +220,7 @@ template <bool Q8> struct inkx_kernel {
 #pragma unroll
                 for (int c = 0; c < 16; ++c) {
                     slm_block_store<uint32_t, 8>(TILE_B + c * 256 + lt * 32, vd.template select<8, 1>(c * 8));
+                }
                 }
             }
             barrier();
@@ -229,16 +258,34 @@ template <bool Q8> struct inkx_kernel {
             // S^T = K . Q^T for keys kt..kt+7 and kt+8..kt+15
             simd<float, 64> st0 = 0.0f, st1 = 0.0f;
             const int64_t   kl  = p.n_kv - kt < 16 ? p.n_kv - kt : 16;
+            (void) kl;
+            {
+                // [a770] the K (and Q) operands of step s + 1 are loaded before the dpas of step s: loaded right
+                // before its dpas into one register block, every step waited a whole SLM round trip
+                constexpr int      KD = INKX_KD;  // operand sets in flight
+                simd<uint32_t, 64> ka0[KD], ka1[KD], qb[KD];
+                auto ld = [&](const int s, const int bf) SYCL_ESIMD_FUNCTION {
+                    ka0[bf] = slm_block_load<uint32_t, 64>(s * 512);
+                    ka1[bf] = slm_block_load<uint32_t, 64>(s * 512 + 256);
+                    if constexpr (SD) {
+                        qb[bf] = qreg.template select<64, 1>(s * 64);
+                    } else {
+                        qb[bf] = slm_block_load<uint32_t, 64>(qslm + s * 256);
+                    }
+                };
 #pragma unroll
-            for (int s = 0; s < 8; ++s) {
-                simd<uint32_t, 64> b  = slm_block_load<uint32_t, 64>(qslm + s * 256);
-                (void) kl;
-                simd<sycl::half, 128> bh = b.template bit_cast_view<sycl::half>();
-                // 8 key rows x 8 dwords (dims 16s..16s+15) from the SLM tile, row-major A
-                simd<uint32_t, 64> a0 = slm_block_load<uint32_t, 64>(s * 512);
-                simd<uint32_t, 64> a1 = slm_block_load<uint32_t, 64>(s * 512 + 256);
-                st0 = xmx::dpas<8, 8, float, float>(st0, bh, simd<sycl::half, 128>(a0.template bit_cast_view<sycl::half>()));
-                st1 = xmx::dpas<8, 8, float, float>(st1, bh, simd<sycl::half, 128>(a1.template bit_cast_view<sycl::half>()));
+                for (int s = 0; s < KD - 1; ++s) {
+                    ld(s, s);
+                }
+#pragma unroll
+                for (int s = 0; s < 8; ++s) {
+                    if (s + KD - 1 < 8) {
+                        ld(s + KD - 1, (s + KD - 1) % KD);
+                    }
+                    simd<sycl::half, 128> bh = qb[s % KD].template bit_cast_view<sycl::half>();
+                    st0 = xmx::dpas<8, 8, float, float>(st0, bh, simd<sycl::half, 128>(ka0[s % KD].template bit_cast_view<sycl::half>()));
+                    st1 = xmx::dpas<8, 8, float, float>(st1, bh, simd<sycl::half, 128>(ka1[s % KD].template bit_cast_view<sycl::half>()));
+                }
             }
             // S[q][16] from S^T[key][q], plus the bias
             simd<float, 8 * 16> sc;
@@ -308,18 +355,26 @@ template <bool Q8> struct inkx_kernel {
             if (!(corr == 1.0f).all()) {
                 simd<float, 64> cr = corr.template replicate_vs_w_hs<8, 1, 8, 0>(0);
 #pragma unroll
-                for (int c = 0; c < 16; ++c) {
+                for (int c = 0; c < NC; ++c) {
                     O.template select<64, 1>(c * 64) *= cr;
                 }
             }
             // P . V
             simd<sycl::half, 128> ph = sc;  // A: [8 q][16 keys]
+            {
+                // [a770] V operands two chunks ahead of their dpas (see QK)
+                simd<uint32_t, 64> vb[3];
+                vb[0] = slm_block_load<uint32_t, 64>(TILE_B + (dh * NC + 0) * 256);
+                vb[1] = slm_block_load<uint32_t, 64>(TILE_B + (dh * NC + 1) * 256);
 #pragma unroll
-            for (int c = 0; c < 16; ++c) {
-                simd<uint32_t, 64>    vb2 = slm_block_load<uint32_t, 64>(TILE_B + c * 256);
-                simd<sycl::half, 128> bv  = vb2.template bit_cast_view<sycl::half>();
-                O.template select<64, 1>(c * 64) =
-                    xmx::dpas<8, 8, float, float>(simd<float, 64>(O.template select<64, 1>(c * 64)), bv, ph);
+                for (int c = 0; c < NC; ++c) {
+                    if (c + 2 < NC) {
+                        vb[(c + 2) % 3] = slm_block_load<uint32_t, 64>(TILE_B + (dh * NC + c + 2) * 256);
+                    }
+                    simd<sycl::half, 128> bv = vb[c % 3].template bit_cast_view<sycl::half>();
+                    O.template select<64, 1>(c * 64) =
+                        xmx::dpas<8, 8, float, float>(simd<float, 64>(O.template select<64, 1>(c * 64)), bv, ph);
+                }
             }
         }
         if (p.n_chunks > 1) {
@@ -327,20 +382,21 @@ template <bool Q8> struct inkx_kernel {
 #pragma unroll
             for (int q = 0; q < 8; ++q) {
                 if (active && q < nq) {
-                    simd<float, D> row;
+                    simd<float, DO> row;
 #pragma unroll
-                    for (int c = 0; c < 16; ++c) {
+                    for (int c = 0; c < NC; ++c) {
                         row.template select<8, 1>(c * 8) = O.template select<8, 1>(c * 64 + q * 8);
                     }
                     float * pp = p.part + (((int64_t) ch * p.n_stream * p.n_q + qq0 + q) * p.H + hh) * (2 + D);
                     simd<float, 2> ml;
                     ml[0] = M[q];
                     ml[1] = L[q];
-                    scatter<float, 2>(pp, simd<uint32_t, 2>(0, 4), ml);
-                    scatter<float, 16>(pp + 2, simd<uint32_t, 16>(0, 4), row.template select<16, 1>(0));
+                    if (dh == 0) {
+                        scatter<float, 2>(pp, simd<uint32_t, 2>(0, 4), ml);
+                    }
 #pragma unroll
-                    for (int j = 1; j < 8; ++j) {
-                        scatter<float, 16>(pp + 2 + 16 * j, simd<uint32_t, 16>(0, 4), row.template select<16, 1>(16 * j));
+                    for (int j = 0; j < DO / 16; ++j) {
+                        scatter<float, 16>(pp + 2 + dh * DO + 16 * j, simd<uint32_t, 16>(0, 4), row.template select<16, 1>(16 * j));
                     }
                 }
             }
@@ -365,14 +421,14 @@ template <bool Q8> struct inkx_kernel {
 #pragma unroll
         for (int q = 0; q < 8; ++q) {
             if (active && q < nq) {
-                simd<float, D> row;
+                simd<float, DO> row;
 #pragma unroll
-                for (int c = 0; c < 16; ++c) {
+                for (int c = 0; c < NC; ++c) {
                     row.template select<8, 1>(c * 8) = O.template select<8, 1>(c * 64 + q * 8);
                 }
                 row = row * (float) inv[q];
-                float * out = p.dst + ((qq0 + q) * p.H + hh) * p.dst_nb1;
-                block_store<float, D>(out, row);
+                float * out = p.dst + ((qq0 + q) * p.H + hh) * p.dst_nb1 + dh * DO;
+                block_store<float, DO>(out, row);
             }
         }
     }
@@ -570,7 +626,14 @@ bool ggml_sycl_fattn_ink_xmx(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
         p.part = part.alloc((size_t) p.n_chunks * p.n_stream * p.n_q * p.H * (2 + D));
     }
     const sycl::nd_range<1> nr(sycl::range<1>(n_wg * p.n_chunks * WT), sycl::range<1>(WT));
-    if (K->type == GGML_TYPE_Q8_0) {
+    // split D (two threads a query block) measured slower: off unless GGML_SYCL_FA_SPLITD=1
+    static const bool sd = getenv("GGML_SYCL_FA_SPLITD") && atoi(getenv("GGML_SYCL_FA_SPLITD"));
+    const sycl::nd_range<1> nr2(sycl::range<1>(n_wg * p.n_chunks * 2 * WT), sycl::range<1>(2 * WT));
+    if (sd && K->type == GGML_TYPE_Q8_0) {
+        ctx.stream()->parallel_for(nr2, inkx_kernel<true, true>{ p });
+    } else if (sd) {
+        ctx.stream()->parallel_for(nr2, inkx_kernel<false, true>{ p });
+    } else if (K->type == GGML_TYPE_Q8_0) {
         ctx.stream()->parallel_for(nr, inkx_kernel<true>{ p });
     } else {
         ctx.stream()->parallel_for(nr, inkx_kernel<false>{ p });
