@@ -51,12 +51,12 @@ template <bool Q8> ESIMD_INLINE esimd::simd<uint32_t, 64> inkx_row(const char * 
     if constexpr (!Q8) {
         return block_load<uint32_t, 64>((const uint32_t *) r);
     } else {
-        // 136 bytes, 4-byte aligned: 34 dwords
-        simd<uint32_t, 32> w0 = gather<uint32_t, 32>((const uint32_t *) r, simd<uint32_t, 32>(0, 4));
-        simd<uint32_t, 2>  w1 = gather<uint32_t, 2>((const uint32_t *) r, simd<uint32_t, 2>(128, 4));
+        // 136 bytes, 4-byte aligned: 34 dwords. [a770] LSC block loads (one address a message; the cache hints
+        // select the LSC path, which takes 4-byte aligned rows) instead of gathers of 32 addresses
+        constexpr properties props{ cache_hint_L1<cache_hint::cached>, cache_hint_L2<cache_hint::cached>, alignment<4> };
         simd<uint32_t, 34> w;
-        w.template select<32, 1>(0) = w0;
-        w.template select<2, 1>(32) = w1;
+        w.template select<32, 1>(0) = block_load<uint32_t, 32>((const uint32_t *) r, props);
+        w.template select<2, 1>(32) = block_load<uint32_t, 2>((const uint32_t *) r + 32, props);
         auto               b = w.template bit_cast_view<int8_t>();
         auto               h = w.template bit_cast_view<sycl::half>();
         simd<sycl::half, D> out;
@@ -188,7 +188,7 @@ template <bool Q8> struct inkx_kernel {
                 continue;
             }
             // mask of the 8 query rows x 16 keys: one branch for the tile, not one per row
-            simd<float, 8 * 16> mk;
+            simd<sycl::half, 8 * 16> mk;  // half: 8 registers, not 16 (the loop spilled)
             if (p.dbg & 4) {
                 mk = 0.0f;
             } else if (kt + 16 <= p.n_kv) {
@@ -206,7 +206,7 @@ template <bool Q8> struct inkx_kernel {
                     mk.template select<16, 1>(q * 16) = mh;
                 }
             }
-            if (!(mk > -INFINITY).any()) {
+            if (!(mk > (sycl::half) -INFINITY).any()) {
                 continue;
             }
             // S^T = K . Q^T for keys kt..kt+7 and kt+8..kt+15
@@ -230,7 +230,6 @@ template <bool Q8> struct inkx_kernel {
                 sc.template select<8, 1>(q * 16)     = st0.template select<8, 8>(q);
                 sc.template select<8, 1>(q * 16 + 8) = st1.template select<8, 8>(q);
             }
-            simd<float, 8 * 16> bias = 0.0f;
             if (!(p.dbg & 2)) {
                 simd<int32_t, 8 * 16> bins = 0;
                 if (p.idx_al && kl == 16) {
@@ -249,19 +248,19 @@ template <bool Q8> struct inkx_kernel {
                 }
                 if ((bins == far_bin).all()) {
                     // all far (the distant keys of the full-attention layers): no dependent gathers
-                    bias = tex.template replicate_vs_w_hs<8, 1, 16, 0>(0);
+                    sc += tex.template replicate_vs_w_hs<8, 1, 16, 0>(0);
                 } else {
 #pragma unroll
                     for (int q = 0; q < 8; ++q) {
-                        bias.template select<16, 1>(q * 16) =
+                        sc.template select<16, 1>(q * 16) +=
                             gather<float, 16>(trow[q], simd<uint32_t, 16>(bins.template select<16, 1>(q * 16)) * 4u);
                     }
                 }
             }
             {
-                simd<float, 8 * 16> row = sc + mk + bias;
-                row.merge(simd<float, 8 * 16>(-INFINITY), mk == -INFINITY);
-                sc = row;
+                simd<float, 8 * 16> mf = mk;
+                sc += mf;
+                sc.merge(simd<float, 8 * 16>(-INFINITY), mf == -INFINITY);
             }
             // online softmax per query row
             simd<float, 8> mt;
