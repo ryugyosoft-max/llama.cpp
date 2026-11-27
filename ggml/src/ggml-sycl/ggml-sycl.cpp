@@ -6776,7 +6776,7 @@ static int ggml_sycl_try_gdn_cache_fusion(const ggml_cgraph * cgraph, int node_i
 struct sycl_timeline {
     bool                     on = getenv("GGML_SYCL_TIMELINE") && atoi(getenv("GGML_SYCL_TIMELINE"));
     uint64_t *               dev = nullptr;
-    static constexpr int     MAXS = 8192;
+    static constexpr int     MAXS = 32768;
     std::vector<std::string> labels;
     long                     graphs = 0;
     double                   total_ticks = 0;
