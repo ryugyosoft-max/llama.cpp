@@ -468,8 +468,15 @@ struct ch_planner {
         }
         auto & sc = S.scratch[S.n_scratch++];
         if (sc.second < nb) {
-            sc.first  = (char *) sycl::malloc_device(nb, *S.upq);  // the old one may be in a recorded graph: it stays
-            sc.second = nb;
+            // The old one stays: a recorded SYCL graph (there is one per graph key) may still use it. Sizes that grow
+            // with the context (the attention partials) grow by powers of two, so what is left behind stays below
+            // the size in use.
+            size_t cap = 4096;
+            while (cap < nb) {
+                cap *= 2;
+            }
+            sc.first  = (char *) sycl::malloc_device(cap, *S.upq);
+            sc.second = cap;
         }
         return sc.first;
     }
@@ -1016,7 +1023,7 @@ struct ch_planner {
         }
         const int64_t H = Q->ne[2], Hkv = K->ne[2], n_kv = K->ne[1];
         const bool    q8 = K->type == GGML_TYPE_Q8_0;
-        static const int64_t max_kv = getenv("GGML_SYCL_CHAIN_FA_KV") ? atoll(getenv("GGML_SYCL_CHAIN_FA_KV")) : 65536;
+        static const int64_t max_kv = getenv("GGML_SYCL_CHAIN_FA_KV") ? atoll(getenv("GGML_SYCL_CHAIN_FA_KV")) : 262144;
         if (Q->ne[1] * Q->ne[3] != 1 || Q->ne[0] != 128 || K->ne[0] != 128 || V->ne[0] != 128 || K->type != V->type ||
             (!q8 && K->type != GGML_TYPE_F16) || H != 3 * Hkv || Hkv < 1 || Hkv > 64 || V->ne[2] != Hkv || V->ne[1] != n_kv || K->ne[3] != 1 ||
             V->ne[3] != 1 || n_kv < 1 || n_kv > max_kv || K->nb[1] % 4 || V->nb[1] % 4 || K->nb[2] % 4 || V->nb[2] % 4 ||
