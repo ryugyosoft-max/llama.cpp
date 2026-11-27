@@ -23,6 +23,7 @@
 #include "ink-chain-kernel.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <deque>
@@ -106,6 +107,7 @@ struct ch_state {
     long                                      n_checked = 0, n_bad = 0;
     // outputs moved out of the graph allocator's buffer (see ch_planner::relocate): the scratch buffers, by order of
     // use in a graph (they stay: recorded SYCL graphs keep the pointers), and what to restore after the compute
+    std::map<const void *, bool>                   hadamard_ok;  // by weight data
     std::vector<std::pair<char *, size_t>>         scratch;
     size_t                                         n_scratch = 0;
     std::vector<std::pair<ggml_tensor *, void *>>  undo;
@@ -118,6 +120,14 @@ struct ch_planner {
     ch_state &                                    S;
     std::unordered_map<const ggml_tensor *, int>  index;
     std::map<std::string, int>                    why;
+    // per tensor (view roots): the compute nodes that read it, in graph order, and the tensors that are views of it
+    std::unordered_map<const ggml_tensor *, std::vector<int>>           users;
+    std::unordered_map<const ggml_tensor *, std::vector<ggml_tensor *>> views;
+    const std::vector<int> & users_of(const ggml_tensor * t) const {
+        static const std::vector<int> none;
+        auto                          it = users.find(t);
+        return it == users.end() ? none : it->second;
+    }
 
     bool nope(const char * w) {
         why[w]++;
@@ -165,8 +175,8 @@ struct ch_planner {
     }
 
     // w is the orthonormal Walsh-Hadamard matrix (Sylvester order): the chain kernels transform in registers
-    std::map<const void *, bool> hadamard_ok;
     bool hadamard(const ggml_tensor * w) {
+        auto & hadamard_ok = S.hadamard_ok;
         auto it = hadamard_ok.find(w->data);
         if (it != hadamard_ok.end()) {
             return it->second;
@@ -432,21 +442,17 @@ struct ch_planner {
 
     // every chain node but the outputs is used inside the chain only
     bool users_ok(const std::set<const ggml_tensor *> & chain, const std::set<const ggml_tensor *> & outs) {
-        for (int k = 0; k < g->n_nodes; ++k) {
-            const ggml_tensor * n = g->nodes[k];
-            if (is_view_or_noop(n) || chain.count(n)) {
+        for (const ggml_tensor * t : chain) {
+            if (outs.count(t)) {
                 continue;
             }
-            for (int s = 0; s < GGML_MAX_SRC && n->src[s]; ++s) {
-                const ggml_tensor * r = root(n->src[s]);
-                if (chain.count(r) && !outs.count(r)) {
+            if (t->flags & GGML_TENSOR_FLAG_OUTPUT) {
+                return false;
+            }
+            for (int k : users_of(t)) {
+                if (!chain.count(g->nodes[k])) {
                     return false;
                 }
-            }
-        }
-        for (const ggml_tensor * t : chain) {
-            if ((t->flags & GGML_TENSOR_FLAG_OUTPUT) && !outs.count(t)) {
-                return false;
             }
         }
         return true;
@@ -475,11 +481,12 @@ struct ch_planner {
                 t->data = (char *) t->data + delta;
             }
         };
-        for (int k = 0; k < g->n_nodes; ++k) {
-            move(g->nodes[k]);
-        }
-        for (int k = 0; k < g->n_leafs; ++k) {
-            move(g->leafs[k]);
+        move(const_cast<ggml_tensor *>(n));
+        auto vi = views.find(n);
+        if (vi != views.end()) {
+            for (ggml_tensor * v : vi->second) {
+                move(v);
+            }
         }
         S.n_reloc++;
         return true;
@@ -717,19 +724,11 @@ struct ch_planner {
     // the only compute node that reads t (through views), or null
     const ggml_tensor * single_user(const ggml_tensor * t) const {
         const ggml_tensor * u = nullptr;
-        for (int k = 0; k < g->n_nodes; ++k) {
-            const ggml_tensor * n = g->nodes[k];
-            if (is_view_or_noop(n)) {
-                continue;
+        for (int k : users_of(t)) {
+            if (u && u != g->nodes[k]) {
+                return nullptr;
             }
-            for (int s = 0; s < GGML_MAX_SRC && n->src[s]; ++s) {
-                if (root(n->src[s]) == t) {
-                    if (u && u != n) {
-                        return nullptr;
-                    }
-                    u = n;
-                }
-            }
+            u = g->nodes[k];
         }
         return u;
     }
@@ -737,15 +736,9 @@ struct ch_planner {
         if (t->flags & GGML_TENSOR_FLAG_OUTPUT) {
             return true;
         }
-        for (int k = 0; k < g->n_nodes; ++k) {
-            const ggml_tensor * n = g->nodes[k];
-            if (is_view_or_noop(n) || std::find(chain.begin(), chain.end(), n) != chain.end()) {
-                continue;
-            }
-            for (int s = 0; s < GGML_MAX_SRC && n->src[s]; ++s) {
-                if (root(n->src[s]) == t) {
-                    return true;
-                }
+        for (int k : users_of(t)) {
+            if (std::find(chain.begin(), chain.end(), g->nodes[k]) == chain.end()) {
+                return true;
             }
         }
         return false;
@@ -852,7 +845,7 @@ struct ch_planner {
             if (!n2) {
                 // all users are CONT copies (at most three)?
                 bool all_cont = true;
-                for (int k = 0; k < g->n_nodes; ++k) {
+                for (int k : users_of(mo)) {
                     const ggml_tensor * u = g->nodes[k];
                     for (int s2 = 0; s2 < GGML_MAX_SRC && u->src[s2] && !is_view_or_noop(u); ++s2) {
                         if (root(u->src[s2]) == mo) {
@@ -873,7 +866,7 @@ struct ch_planner {
             }
         } else {
             const ggml_tensor * cts[4] = { nullptr, nullptr, nullptr, nullptr };
-            for (int k = 0; k < g->n_nodes; ++k) {
+            for (int k : users_of(mo)) {
                 const ggml_tensor * u = g->nodes[k];
                 for (int s2 = 0; s2 < GGML_MAX_SRC && u->src[s2] && !is_view_or_noop(u); ++s2) {
                     if (root(u->src[s2]) != mo) {
@@ -1029,6 +1022,15 @@ struct ch_planner {
             (mask && (mask->type != GGML_TYPE_F16 || !ggml_is_contiguous(mask) || ggml_nelements(mask) != n_kv || ((uintptr_t) mask->data % 4))) ||
             ix->type != GGML_TYPE_I32 || !ggml_is_contiguous(ix) || ggml_nelements(ix) != n_kv || !cont_f32(table) || table->ne[1] != H ||
             ggml_nelements(table) != table->ne[0] * H || (sinks && (!cont_f32(sinks) || ggml_nelements(sinks) != H))) {
+            if (ch_debug() >= 3) {
+                fprintf(stderr, "ink-chain:   fa: Q [%lld,%lld,%lld,%lld] K %s [%lld,%lld,%lld,%lld] nb %zu,%zu mask %s [%lld,%lld,%lld,%lld] c%d idx %s [%lld,%lld] c%d table [%lld,%lld]\n",
+                        (long long) Q->ne[0], (long long) Q->ne[1], (long long) Q->ne[2], (long long) Q->ne[3], ggml_type_name(K->type),
+                        (long long) K->ne[0], (long long) K->ne[1], (long long) K->ne[2], (long long) K->ne[3], K->nb[1], K->nb[2],
+                        mask ? ggml_type_name(mask->type) : "-", mask ? (long long) mask->ne[0] : 0, mask ? (long long) mask->ne[1] : 0,
+                        mask ? (long long) mask->ne[2] : 0, mask ? (long long) mask->ne[3] : 0, mask ? (int) ggml_is_contiguous(mask) : 0,
+                        ggml_type_name(ix->type), (long long) ix->ne[0], (long long) ix->ne[1], (int) ggml_is_contiguous(ix),
+                        (long long) table->ne[0], (long long) table->ne[1]);
+            }
             return nope("fa shape");
         }
         std::vector<const ggml_tensor *> chain = { F }, outs;
@@ -1491,6 +1493,21 @@ void check(ggml_backend_sycl_context & ctx, const ggml_cgraph * g, const ch_plan
 }  // namespace
 
 void ggml_sycl_chain_prepare(ggml_backend_sycl_context & ctx, const ggml_cgraph * g, bool vm_active) {
+    struct timer {  // GGML_SYCL_CHAIN_DEBUG: the host time of the planning
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        int                                   n_nodes;
+        ~timer() {
+            static double total = 0;
+            static long   calls = 0;
+            const double  ms    = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            total += ms;
+            calls++;
+            if (ch_debug() && (ms > 5.0 || calls % 500 == 0)) {
+                fprintf(stderr, "ink-chain: planning %d nodes took %.1f ms (%ld calls, %.1f ms in all)\n", n_nodes, ms, calls, total);
+            }
+        }
+    } tm;
+    tm.n_nodes   = g->n_nodes;
     ch_state & S = g_ch;
     S.active     = false;
     S.planned    = nullptr;
@@ -1506,11 +1523,27 @@ void ggml_sycl_chain_prepare(ggml_backend_sycl_context & ctx, const ggml_cgraph 
     S.owner.assign(g->n_nodes, -1);
     S.n_scratch = 0;
     S.n_reloc   = 0;
-    ch_planner P{ g, S, {}, {}, {} };
+    ch_planner P{ g, S, {}, {}, {}, {} };
     for (int i = 0; i < g->n_nodes; ++i) {
-        const ggml_tensor * n = g->nodes[i];
+        ggml_tensor * n = g->nodes[i];
         if (!is_view_or_noop(n) && (n->flags & GGML_TENSOR_FLAG_COMPUTE)) {
             P.index[n] = i;
+        }
+        if (n->view_src) {
+            P.views[n->view_src].push_back(n);
+        }
+        if (!is_view_or_noop(n)) {
+            for (int s2 = 0; s2 < GGML_MAX_SRC && n->src[s2]; ++s2) {
+                std::vector<int> & u = P.users[root(n->src[s2])];
+                if (u.empty() || u.back() != i) {
+                    u.push_back(i);
+                }
+            }
+        }
+    }
+    for (int i = 0; i < g->n_leafs; ++i) {
+        if (g->leafs[i]->view_src) {
+            P.views[g->leafs[i]->view_src].push_back(g->leafs[i]);
         }
     }
     std::map<int, int> n_kind;
@@ -1562,11 +1595,8 @@ void ggml_sycl_chain_prepare(ggml_backend_sycl_context & ctx, const ggml_cgraph 
         }
         int  owner = -1;
         bool ok    = true;
-        for (int k = 0; k < g->n_nodes && ok; ++k) {
+        for (int k : P.users_of(n)) {
             const ggml_tensor * u = g->nodes[k];
-            if (is_view_or_noop(u)) {
-                continue;
-            }
             for (int s2 = 0; s2 < GGML_MAX_SRC && u->src[s2]; ++s2) {
                 if (root(u->src[s2]) == n) {
                     // a CONCAT of a chain's convolution, run where the state rows are still the old ones
@@ -1589,11 +1619,12 @@ void ggml_sycl_chain_prepare(ggml_backend_sycl_context & ctx, const ggml_cgraph 
                 t->data = (char *) t->data + delta;
             }
         };
-        for (int k = 0; k < g->n_nodes; ++k) {
-            move(g->nodes[k]);
-        }
-        for (int k = 0; k < g->n_leafs; ++k) {
-            move(g->leafs[k]);
+        move(n);
+        auto vi = P.views.find(n);
+        if (vi != P.views.end()) {
+            for (ggml_tensor * v : vi->second) {
+                move(v);
+            }
         }
         S.role[i]  = -2;
         S.owner[i] = owner;
