@@ -397,6 +397,81 @@ ESIMD_INLINE float ch_rowsum(int off, int nt) {
     return ch_sum16(c + b);
 }
 
+// N sums at once, level by level: an instruction is issued when its operands are there and nothing overtakes it, so
+// one sum after the other would wait N times for the ~8 dependent steps of a reduction
+template <int N> ESIMD_INLINE void ch_sums64(esimd::simd<float, 64> * v, esimd::simd<float, 8> & out, int at) {
+    using namespace esimd;
+    simd<float, 32> a[N];
+    simd<float, 16> b[N];
+    simd<float, 8>  c[N];
+    simd<float, 4>  d[N];
+    simd<float, 2>  e[N];
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        a[i] = v[i].template select<32, 1>(0) + v[i].template select<32, 1>(32);
+    }
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        b[i] = a[i].template select<16, 1>(0) + a[i].template select<16, 1>(16);
+    }
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        c[i] = b[i].template select<8, 1>(0) + b[i].template select<8, 1>(8);
+    }
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        d[i] = c[i].template select<4, 1>(0) + c[i].template select<4, 1>(4);
+    }
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        e[i] = d[i].template select<2, 1>(0) + d[i].template select<2, 1>(2);
+    }
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        out[at + i] = (float) e[i][0] + (float) e[i][1];
+    }
+}
+
+// the sums of the first nt floats of N consecutive SLM rows (256 bytes apart), level by level
+template <int N> ESIMD_INLINE void ch_rowsums(int off, int nt, esimd::simd<float, 8> & out) {
+    using namespace esimd;
+    simd<float, 32> a[N];
+    simd<float, 16> b[N];
+    simd<float, 8>  c[N];
+    simd<float, 4>  d[N];
+    simd<float, 2>  e[N];
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        a[i] = slm_block_load<float, 32>(off + 256 * i);
+        b[i] = slm_block_load<float, 16>(off + 256 * i + 128);
+    }
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        a[i].merge(simd<float, 32>(0.0f), simd<int, 32>(0, 1) >= nt);
+        b[i].merge(simd<float, 16>(0.0f), simd<int, 16>(32, 1) >= nt);
+    }
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        b[i] = (a[i].template select<16, 1>(0) + a[i].template select<16, 1>(16)) + b[i];
+    }
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        c[i] = b[i].template select<8, 1>(0) + b[i].template select<8, 1>(8);
+    }
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        d[i] = c[i].template select<4, 1>(0) + c[i].template select<4, 1>(4);
+    }
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        e[i] = d[i].template select<2, 1>(0) + d[i].template select<2, 1>(2);
+    }
+#pragma unroll
+    for (int i = 0; i < N; ++i) {
+        out[i] = (float) e[i][0] + (float) e[i][1];
+    }
+}
+
 // NQ: 1, or 4 for any number of queries up to 4
 template <bool PROF, int NQ> struct mix_kernel_t {
     static constexpr int PW = NQ == 1 ? 8 : 32;  // rows of partial sums: x.x, x.q_j, stack_i.q_j
@@ -459,7 +534,18 @@ template <bool PROF, int NQ> struct mix_kernel_t {
             x = block_load<float, 64>(M.x_in + c0, lp);
         }
         simd<float, PW> pv = 0.0f;
-        pv[0]              = ch_sum64(x * x);
+        if constexpr (NQ == 1) {
+            // rows 0 x.x, 1 x.q, 2 + i stack_i.q
+            simd<float, 64> pr[6];
+            pr[0] = x * x;
+            pr[1] = x * q[0];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                pr[2 + i] = st[i] * q[0];
+            }
+            ch_sums64<6>(pr, pv, 0);
+        } else {
+        pv[0] = ch_sum64(x * x);
 #pragma unroll
         for (int j = 0; j < NQ; ++j) {
             if (NQ == 1 || j < M.nq) {
@@ -472,23 +558,35 @@ template <bool PROF, int NQ> struct mix_kernel_t {
                 }
             }
         }
+        }
         slm_scatter<float, PW>(simd<uint32_t, PW>(0u, 256u) + (uint32_t) (MX_R1 + 4 * t), pv);
         CH_STAMP(p0, 1);
         barrier();
         CH_STAMP(p0, 2);
-        const float     inv1 = M.normed ? 1.0f : 1.0f / ch_sqrt(ch_rowsum(MX_R1, M.nt) / (float) M.C + M.eps1);
+        simd<float, 8> RS = 0.0f;
+        if constexpr (NQ == 1) {
+            ch_rowsums<6>(MX_R1, M.nt, RS);
+        } else {
+            RS[0] = ch_rowsum(MX_R1, M.nt);
+        }
+        const float     inv1 = M.normed ? 1.0f : 1.0f / ch_sqrt((float) RS[0] / (float) M.C + M.eps1);
         simd<float, 64> mx[NQ];
 #pragma unroll
         for (int j = 0; j < NQ; ++j) {
             mx[j] = 0.0f;
             if (NQ == 1 || j < M.nq) {
                 simd<float, 8> z = 0.0f;
-                z[0]             = ch_rowsum(MX_R1 + 256 * row_xq(j), M.nt) * inv1;
+                if constexpr (NQ == 1) {
+                    z.template select<5, 1>(0) = RS.template select<5, 1>(1);
+                    z[0]                       = (float) z[0] * inv1;
+                } else {
+                z[0] = ch_rowsum(MX_R1 + 256 * row_xq(j), M.nt) * inv1;
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     if (NQ == 1 || i < M.nb) {
                         z[1 + i] = ch_rowsum(MX_R1 + 256 * row_sq(i, j), M.nt);
                     }
+                }
                 }
                 z = z * M.sm_scale;
                 z.merge(simd<float, 8>(-1e30f), simd<int, 8>(0, 1) > M.nb);
@@ -703,17 +801,48 @@ template <bool PROF, bool Q8> struct fa_kernel_t {
                 // the 8 rows one after the other: row j ends in lane j
                 for (int j = 0; j < F.rows; ++j) {
                     simd<float, 128> kf = fa_deq<Q8>(raw.template select<RW, 1>(0));
+                    // the three dot products level by level: an instruction is issued when its operands are there,
+                    // and nothing overtakes it, so one head after the other would wait three times
+                    simd<float, 128> pr[3];
+                    simd<float, 64>  s1[3];
+                    simd<float, 32>  s2[3];
+                    simd<float, 16>  s3[3];
+                    simd<float, 8>   s4[3];
+                    simd<float, 4>   s5[3];
+                    simd<float, 2>   s6[3];
 #pragma unroll
                     for (int h = 0; h < 3; ++h) {
-                        simd<float, 128> pr = kf * Q[h];
-                        simd<float, 16>  a0 = (pr.template select<16, 1>(0) + pr.template select<16, 1>(16)) +
-                                              (pr.template select<16, 1>(32) + pr.template select<16, 1>(48));
-                        simd<float, 16>  a1 = (pr.template select<16, 1>(64) + pr.template select<16, 1>(80)) +
-                                              (pr.template select<16, 1>(96) + pr.template select<16, 1>(112));
-                        const float      r  = ch_sum16(a0 + a1);
-                        simd<float, 7>   sh = sc[h].template select<7, 1>(1);
+                        pr[h] = kf * Q[h];
+                    }
+#pragma unroll
+                    for (int h = 0; h < 3; ++h) {
+                        s1[h] = pr[h].template select<64, 1>(0) + pr[h].template select<64, 1>(64);
+                    }
+#pragma unroll
+                    for (int h = 0; h < 3; ++h) {
+                        s2[h] = s1[h].template select<32, 1>(0) + s1[h].template select<32, 1>(32);
+                    }
+#pragma unroll
+                    for (int h = 0; h < 3; ++h) {
+                        s3[h] = s2[h].template select<16, 1>(0) + s2[h].template select<16, 1>(16);
+                    }
+#pragma unroll
+                    for (int h = 0; h < 3; ++h) {
+                        s4[h] = s3[h].template select<8, 1>(0) + s3[h].template select<8, 1>(8);
+                    }
+#pragma unroll
+                    for (int h = 0; h < 3; ++h) {
+                        s5[h] = s4[h].template select<4, 1>(0) + s4[h].template select<4, 1>(4);
+                    }
+#pragma unroll
+                    for (int h = 0; h < 3; ++h) {
+                        s6[h] = s5[h].template select<2, 1>(0) + s5[h].template select<2, 1>(2);
+                    }
+#pragma unroll
+                    for (int h = 0; h < 3; ++h) {
+                        simd<float, 7> sh = sc[h].template select<7, 1>(1);
                         sc[h].template select<7, 1>(0) = sh;
-                        sc[h][7]                       = r;
+                        sc[h][7]                       = (float) s6[h][0] + (float) s6[h][1];
                     }
                     simd<uint32_t, 7 * RW> rs = raw.template select<7 * RW, 1>(RW);
                     raw.template select<7 * RW, 1>(0) = rs;
