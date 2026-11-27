@@ -100,6 +100,7 @@
 #include "ggml-sycl/gated_delta_net.hpp"
 #include "ggml-sycl/pool.hpp"
 #include "ggml-sycl/cross_entropy_loss.hpp"
+#include "ggml-sycl/fused-gemm-esimd.hpp"
 
 #define MEM_SIZE_2M	0x00200000
 #define MEM_SIZE_1G	0x40000000
@@ -5140,8 +5141,65 @@ static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor *
     }
 }
 
+// [a770] IQ3_XXS experts in the 16-row tiled layout of the prompt grouped GEMM (GGML_SYCL_IQ3_TILE=0 off): per
+// expert, per (16 rows, superblock) 1568 bytes: d [16 halves], qs [8 k steps][16 rows][8 bytes], aux [8][16][4
+// bytes]. The GEMM loads a k step of 16 rows with block loads instead of misaligned per-row gathers of the 98-byte
+// blocks (~15 % of its time); the decode kernels (nvfp4-mmvq.cpp, TL) read it too. Marked as optimized_feature.reorder.
+static bool ggml_sycl_iq3_tile_enabled(const ggml_tensor * src0) {
+    static const bool on = !getenv("GGML_SYCL_IQ3_TILE") || atoi(getenv("GGML_SYCL_IQ3_TILE"));
+    return on && src0->type == GGML_TYPE_IQ3_XXS && src0->ne[1] % 16 == 0 && src0->ne[0] % QK_K == 0 &&
+           src0->nb[1] == (size_t) (src0->ne[0] / QK_K) * sizeof(block_iq3_xxs) && src0->nb[2] == src0->nb[1] * src0->ne[1] &&
+           ggml_sycl_grouped_gemm_esimd_enabled();
+}
+
+static bool reorder_qw_iq3_tile16(uint8_t * data, int64_t ne1, int64_t ne2, int64_t ne0, dpct::queue_ptr stream) {
+    const int64_t bpr     = ne0 / QK_K;
+    const int64_t estride = ne1 * bpr * (int64_t) sizeof(block_iq3_xxs);
+    const int64_t chunk   = std::min<int64_t>(ne2, 8);
+    uint8_t *     tmp     = sycl::malloc_device<uint8_t>((size_t) (estride * chunk), *stream);
+    if (!tmp) {
+        return false;
+    }
+    for (int64_t e0 = 0; e0 < ne2; e0 += chunk) {
+        const int64_t ne = std::min(chunk, ne2 - e0);
+        uint8_t *     dst = data + e0 * estride;
+        stream->memcpy(tmp, dst, (size_t) (estride * ne));
+        const int64_t n_items = ne * ne1 * bpr;  // (expert, row, superblock)
+        stream->parallel_for(sycl::range<1>((size_t) n_items), [=](sycl::id<1> id) {
+            const int64_t i   = id[0];
+            const int64_t ib  = i % bpr;
+            const int64_t row = (i / bpr) % ne1;
+            const int64_t e   = i / (bpr * ne1);
+            const uint8_t * sb = tmp + e * estride + (row * bpr + ib) * (int64_t) sizeof(block_iq3_xxs);
+            uint8_t *       ob = dst + e * estride + ((row / 16) * bpr + ib) * 1568;
+            const int       rr = (int) (row % 16);
+            ob[rr * 2]     = sb[0];
+            ob[rr * 2 + 1] = sb[1];
+            for (int j = 0; j < 8; ++j) {
+                for (int b = 0; b < 8; ++b) {
+                    ob[32 + j * 128 + rr * 8 + b] = sb[2 + 8 * j + b];
+                }
+                for (int b = 0; b < 4; ++b) {
+                    ob[1056 + j * 64 + rr * 4 + b] = sb[2 + 64 + 4 * j + b];
+                }
+            }
+        });
+    }
+    stream->wait();
+    sycl::free(tmp, *stream);
+    return true;
+}
+
 // Lazily reorder supported MoE expert weights once their fused path is used.
 static void opt_for_reorder_id(ggml_backend_sycl_context * ctx, const ggml_tensor * src0) {
+    if (ggml_sycl_iq3_tile_enabled(src0)) {
+        ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
+        if (extra && !extra->optimized_feature.reorder &&
+            reorder_qw_iq3_tile16((uint8_t *) src0->data, src0->ne[1], src0->ne[2], src0->ne[0], ctx->stream())) {
+            extra->optimized_feature.reorder = true;
+        }
+        return;
+    }
     if (!g_ggml_sycl_enable_optimize || !ctx->opt_feature.reorder) {
         return;
     }
@@ -5820,6 +5878,9 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
     const int64_t n_as = ne02;
     const int64_t n_ids = ids->ne[0];
 
+    if (ggml_sycl_iq3_tile_enabled(src0)) {
+        opt_for_reorder_id(&ctx, src0);  // [a770] before any kernel reads it (a recorded graph has it done already)
+    }
     if (ggml_sycl_nvfp4_mmvq_id(ctx, dst) || ggml_sycl_iq3xxs_mmvq_id_q8(ctx, dst) || ggml_sycl_iq3xxs_mmvq_id_slm(ctx, dst) ||
         ggml_sycl_iq3xxs_mmvq_id(ctx, dst)) {  // [a770] a few tokens
         return;
@@ -5890,6 +5951,10 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         }
     }
 
+    if (src0->type == GGML_TYPE_IQ3_XXS && src0->extra &&
+        ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder) {
+        GGML_ABORT("[a770] tiled IQ3_XXS experts reached the per-expert MUL_MAT_ID path (GGML_SYCL_IQ3_TILE=0 avoids it)");
+    }
     if (getenv("GGML_SYCL_MMID_DEBUG")) {  // [a770]
         fprintf(stderr, "mmid host path: %s ne=[%lld,%lld,%lld] src1=[%lld,%lld,%lld] ids=[%lld,%lld] sched_eligible=%d gather=%d\n",
                 ggml_type_name(src0->type), (long long) ne00, (long long) ne01, (long long) ne02, (long long) ne10,
@@ -7332,6 +7397,10 @@ static bool ggml_sycl_mul_mat_id_needs_sync(ggml_backend_sycl_context * ctx, con
         return true;
     }
     const bool reordered = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
+    // [a770] tiled IQ3_XXS: up to 8 tokens the tiled mat-vec (nvfp4-mmvq.cpp), more the ESIMD grouped GEMM, no host wait
+    if (ggml_sycl_iq3_tile_enabled(src0) && reordered && src1->type == GGML_TYPE_F32 && ids->ne[1] <= 8) {
+        return false;
+    }
     if (ggml_sycl_mul_mat_id_mmvq_eligible(src0, src1, ids, dst)) {
         return reordered ? !ggml_sycl_mul_mat_vec_q_id_reorder_supports_type(src0->type) :
                            !ggml_sycl_mul_mat_vec_q_id_supports_type(src0->type);
@@ -7344,7 +7413,7 @@ static bool ggml_sycl_mul_mat_id_needs_sync(ggml_backend_sycl_context * ctx, con
 // mirrors the paths in ggml_sycl_mul_mat_id() that call opt_for_reorder_id()
 static bool mul_mat_id_reorders_src0(const ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
-    if (ggml_sycl_mul_mat_id_should_use_mmvq(dst) || src0->type == GGML_TYPE_MXFP4) {
+    if (ggml_sycl_mul_mat_id_should_use_mmvq(dst) || src0->type == GGML_TYPE_MXFP4 || ggml_sycl_iq3_tile_enabled(src0)) {
         return true;
     }
     return ggml_sycl_mul_mat_id_device_sched_eligible(dst) &&

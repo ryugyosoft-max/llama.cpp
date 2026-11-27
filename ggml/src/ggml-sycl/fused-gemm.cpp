@@ -1037,6 +1037,10 @@ static void grouped_dequant_gemm_launch(const char * src0_dd, const size_t exper
         }
     }
     GGML_ASSERT(!tiled_b && "a tiled B is only read by the ESIMD kernel");
+    // [a770] reordered IQ3_XXS experts are in the 16-row tiled layout, which only the ESIMD kernel reads
+    if constexpr (std::is_same_v<block_q_t, block_iq3_xxs> && reordered) {
+        GGML_ABORT("tiled IQ3_XXS experts need the ESIMD grouped GEMM");
+    } else {
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<typename S::tsa, 1> tile_a(FG_KSPLIT * S::SG_ROWS * FG_BK, cgh);
         sycl::local_accessor<float, 1>          tile_c(FG_KSPLIT * S::SG_ROWS * S::BN, cgh);
@@ -1053,6 +1057,7 @@ static void grouped_dequant_gemm_launch(const char * src0_dd, const size_t exper
                                                                  tile.n1, tile_a, tile_c, item, dst_rows);
             });
     });
+    }
 }
 
 // src1 f32 rows -> packed [K/V][n_tiles*BN][V], tile t holds its rows [n0, n1) at columns t*BN..,
@@ -1141,12 +1146,22 @@ template <typename F> static bool fg_visit_type(ggml_type type, bool reordered, 
 // among joint_matrix tiles.
 // A call the ESIMD kernel then declines (a shape it does not take) runs that combination's joint_matrix
 // kernel.
+// [a770] the grouped (MUL_MAT_ID) paths: a reordered IQ3_XXS is the 16-row tiled layout that only the ESIMD kernel
+// reads (ggml-sycl.cpp reorder_qw_iq3_tile16), not the planar SoA of the dense reorder
+template <typename F> static bool fg_visit_type_g(ggml_type type, bool reordered, F && f) {
+    if (type == GGML_TYPE_IQ3_XXS && reordered) {
+        f(fg_tag<block_iq3_xxs, true>{});
+        return true;
+    }
+    return fg_visit_type(type, reordered, f);
+}
+
 static int fg_esimd_remap(dpct::queue_ptr stream, int combo, ggml_type src0_type, bool reordered) {
     if (combo < 0 || !ggml_sycl_grouped_gemm_esimd_enabled()) {
         return combo;
     }
     bool covered = false;
-    fg_visit_type(src0_type, reordered, [&](auto tag) {
+    fg_visit_type_g(src0_type, reordered, [&](auto tag) {
         using T = decltype(tag);
         covered = ggml_sycl_grouped_gemm_esimd_has<typename T::type>;
     });
@@ -1263,7 +1278,7 @@ static bool fg_grouped_run(ggml_type src0_type, bool reordered, const void * src
     const typename S::tsb *             packed    = packed_b.get();
     const ggml_sycl_grouped_gemm_tile * tiles_ptr = tiles_dev.get();
     const char *                        src0_dd   = (const char *) src0_base;
-    return fg_visit_type(src0_type, reordered, [&](auto tag) {
+    return fg_visit_type_g(src0_type, reordered, [&](auto tag) {
         using T = decltype(tag);
         grouped_dequant_gemm_launch<S, typename T::type, T::reordered>(src0_dd, expert_stride, tiles_ptr, packed, dst,
                                                                        (int) M, Npad, (int) K, n_tiles, groups_m,
@@ -1281,7 +1296,7 @@ bool ggml_sycl_grouped_dequant_gemm(ggml_type src0_type, bool reordered, const v
         n_active += expert_row_offsets[e + 1] > expert_row_offsets[e];
     }
     if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
-        !ggml_sycl_xmx_gather_type_enabled(src0_type) || !fg_visit_type(src0_type, reordered, [](auto) {})) {
+        !ggml_sycl_xmx_gather_type_enabled(src0_type) || !fg_visit_type_g(src0_type, reordered, [](auto) {})) {
         return false;
     }
     if (!ggml_sycl_grouped_dequant_gemm_shape_ok(src0_type, M, K, total_rows, n_active)) {
@@ -1452,7 +1467,7 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
         constexpr int V = S::VNNI;
         int tmode = 0;
         if constexpr (fg_esimd_combo<S>() && V == 2) {
-            fg_visit_type(src0_type, reordered, [&](auto tag) {
+            fg_visit_type_g(src0_type, reordered, [&](auto tag) {
                 using T = decltype(tag);
                 if constexpr (ggml_sycl_grouped_gemm_esimd_has<typename T::type>) {
                     tmode = ggml_sycl_grouped_gemm_esimd_tiled_b<typename T::type, S::SG>(
@@ -1549,7 +1564,7 @@ static bool fg_grouped_device_run(ggml_type src0_type, bool reordered, const voi
             }
         });
         const int64_t groups_m = (M + S::SG_ROWS - 1) / S::SG_ROWS;
-        return fg_visit_type(src0_type, reordered, [&](auto tag) {
+        return fg_visit_type_g(src0_type, reordered, [&](auto tag) {
             using T = decltype(tag);
             grouped_dequant_gemm_launch<S, typename T::type, T::reordered>((const char *) src0_base, expert_stride,
                 tile_ptr, packed, (float *) dst.base, (int) M, Npad, (int) K, max_tiles, groups_m, stream, dst,
@@ -1568,7 +1583,7 @@ bool ggml_sycl_grouped_dequant_gemm_device_supported(ggml_type src0_type, bool r
     const int64_t total_rows = n_ids * n_tokens;
     // The active expert count is unknown until the GPU builds the schedule.
     if (g_ggml_sycl_dynamic_precision == GGML_SYCL_DYNAMIC_PRECISION_F32 ||
-        !ggml_sycl_xmx_gather_type_enabled(src0_type) || !fg_visit_type(src0_type, reordered, [](auto) {}) ||
+        !ggml_sycl_xmx_gather_type_enabled(src0_type) || !fg_visit_type_g(src0_type, reordered, [](auto) {}) ||
         !ggml_sycl_grouped_dequant_gemm_shape_ok(src0_type, M, K, total_rows, std::min(n_as, total_rows),
                                                 (g_ggml_sycl_mmid_sched & GGML_SYCL_MMID_SCHED_UNBOUNDED) != 0)) {
         return false;

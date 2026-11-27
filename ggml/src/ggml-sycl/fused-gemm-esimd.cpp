@@ -912,17 +912,48 @@ template <int MR> struct grouped_gemm_esimd_a<block_iq3_xxs, MR> {
 
     static constexpr grouped_gemm_esimd::field QS = { 0, 3 * QK_K / 8, 2 }, D = { 3 * QK_K / 8, 2, 0 };
 
-    static bool ok(const int K, const bool aos) {
-        return K % qk == 0 && (aos || grouped_gemm_esimd::surface_ok(K / QK_K * 96));
-    }
+    // reordered (not aos): the 16-row tiled layout, Xe-HPG (16 rows a thread) only
+    static bool ok(const int K, const bool aos) { return K % qk == 0 && (aos || MR == 16); }
     template <typename Sl> static ESIMD_INLINE void load_sb(sb_t & sb, const Sl & s, const int ib) {
         using namespace grouped_gemm_esimd;
+        if constexpr (MR == 16) {
+            if (!s.aos) {
+#pragma unroll
+                for (int hf = 0; hf < 2; ++hf) {
+                    const int       row = s.m0 + hf * 8 + (hf ? s.jump : 0);
+                    const uint8_t * blk = s.x + ((size_t) (row / 16) * s.bpr + ib) * 1568;
+                    simd<uint32_t, 4> dd = block_load<uint32_t, 4>((const uint32_t *) (blk + (row % 16) * 2), overaligned_tag<16>{});
+                    sb.d.template select<8, 1>(hf * 8) = dd.template bit_cast_view<sycl::half>();
+                }
+                return;
+            }
+        }
         simd<uint16_t, MR> dh = s.u16(D, ib, 0);
         sb.d = dh.template bit_cast_view<sycl::half>();
     }
     template <typename Sl> static ESIMD_INLINE void load(raw & r, sb_t & sb, const Sl & s, const int kb, const int j) {
         using namespace grouped_gemm_esimd;
         const int ib = kb / 8;
+        if constexpr (MR == 16) {
+            if (!s.aos) {
+                // [a770] the 16-row tiled layout (reorder_qw_iq3_tile16): per (16 rows, superblock) 1568 bytes, d
+                // [16 halves], qs [8 steps][16 rows][8 bytes], aux [8][16][4 bytes]. Rows 0..7 and 8..15 of the
+                // thread as two 8-row halves (their own blocks with the SITU row jump): four block loads, no gathers.
+#pragma unroll
+                for (int hf = 0; hf < 2; ++hf) {
+                    const int       row = s.m0 + hf * 8 + (hf ? s.jump : 0);
+                    const uint8_t * blk = s.x + ((size_t) (row / 16) * s.bpr + ib) * 1568 + (row % 16) * 0;
+                    const int       rr  = row % 16;
+                    r.q.template select<16, 1>(hf * 16) =
+                        block_load<uint32_t, 16>((const uint32_t *) (blk + 32 + j * 128 + rr * 8), overaligned_tag<16>{});
+                    r.aux.template select<8, 1>(hf * 8) =
+                        block_load<uint32_t, 8>((const uint32_t *) (blk + 1056 + j * 64 + rr * 4), overaligned_tag<16>{});
+                }
+                r.m = simd<sycl::half, MR>(simd<uint16_t, MR>(((r.aux >> 28) << 1) | 1u));
+                r.d = sb.d;
+                return;
+            }
+        }
         r.q   = s.template rows<2>(QS, ib, 8 * j);
         r.aux = s.template rows<1>(QS, ib, 64 + 4 * j);
         r.m   = simd<sycl::half, MR>(simd<uint16_t, MR>(((r.aux >> 28) << 1) | 1u));

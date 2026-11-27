@@ -1163,7 +1163,7 @@ static inline uint32_t iq_neg_mask(uint32_t n4) {  // 4 sign bits -> 0xFF in the
     return ((n4 * 0x00204081u) & 0x01010101u) * 0xFFu;
 }
 
-template <int R>
+template <int R, bool TL = false>
 static void iq3_q8_kernel(const iq3_params p, const int8_t * xq, const float * xd, int xrows_per_tok,
                           const sycl::nd_item<2> & it, uint32_t * grid) {
     for (int i = it.get_local_id(1); i < 256; i += IQ_W * 16) {
@@ -1191,7 +1191,10 @@ static void iq3_q8_kernel(const iq3_params p, const int8_t * xq, const float * x
     const int        xr   = t * xrows_per_tok + (xrows_per_tok == 1 ? 0 : e);
     const int8_t *   xqr  = xq + (int64_t) xr * p.K;
     const float *    xdr  = xd + (int64_t) xr * (p.K / 32);
-    const uint16_t * base = (const uint16_t *) (p.w + (int64_t) ex * p.w_e + (int64_t) row0 * p.w_r);
+    // [a770] TL: the 16-row tiled layout of the grouped GEMM (ggml-sycl.cpp reorder_qw_iq3_tile16): per (16 rows,
+    // superblock) d [16], qs [8 steps][16 rows][4 u16], aux [8][16][2 u16], in u16
+    const uint16_t * base = (const uint16_t *) (p.w + (int64_t) ex * p.w_e + (TL ? 0 : (int64_t) row0 * p.w_r));
+    const uint32_t   nib  = (uint32_t) (p.K / 256);
     const uint32_t   rs   = (uint32_t) (p.w_r / 2);
 
     float     acc[R] = {};
@@ -1206,14 +1209,19 @@ static void iq3_q8_kernel(const iq3_params p, const int8_t * xq, const float * x
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             const uint32_t o   = r * rs + bo;
-            const uint32_t aux = (uint32_t) base[o + 33 + 2 * ib] | ((uint32_t) base[o + 34 + 2 * ib] << 16);
-            const float    db  = (float) sycl::bit_cast<sycl::half>(base[o]) * (0.5f + (float) (aux >> 28)) * 0.5f;
+            const uint32_t tb  = TL ? (((uint32_t) (row0 + r) >> 4) * nib + (uint32_t) (sb >> 3)) * 784u : 0u;
+            const uint32_t trr = TL ? (uint32_t) (row0 + r) & 15u : 0u;
+            const uint32_t i_d = TL ? tb + trr : o;
+            const uint32_t i_a = TL ? tb + 528u + ib * 32u + trr * 2u : o + 33 + 2 * ib;
+            const uint32_t i_q = TL ? tb + 16u + ib * 64u + trr * 4u : o + 1 + 4 * ib;
+            const uint32_t aux = (uint32_t) base[i_a] | ((uint32_t) base[i_a + 1] << 16);
+            const float    db  = (float) sycl::bit_cast<sycl::half>(base[i_d]) * (0.5f + (float) (aux >> 28)) * 0.5f;
             int            si  = 0;
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
                 const uint32_t s7    = (aux >> (7 * l)) & 127u;
                 const uint32_t signs = s7 | ((sycl::popcount(s7) & 1u) << 7);
-                const uint32_t ij    = base[o + 1 + 4 * ib + l];
+                const uint32_t ij    = base[i_q + l];
                 const uint32_t g1    = grid[ij & 0xFF];
                 const uint32_t g2    = grid[ij >> 8];
                 const uint32_t m1    = iq_neg_mask(signs & 15u);
@@ -1238,7 +1246,7 @@ static void iq3_q8_kernel(const iq3_params p, const int8_t * xq, const float * x
 // [a770] multi-token form (speculative verification, small batches): the work-groups of slot (t, e) whose expert
 // already appeared at an earlier slot return; the first slot of an expert collects every token that selected it
 // and computes their rows from one read of the weights. NT is the most tokens of one expert (the batch size).
-template <int R, int NT>
+template <int R, int NT, bool TL = false>
 static void iq3_q8_multi_kernel(const iq3_params p, const int8_t * xq, const float * xd, int xrows_per_tok, int n_tok,
                                 const sycl::nd_item<2> & it, uint32_t * grid) {
     const int slot = it.get_group(0);
@@ -1284,7 +1292,10 @@ static void iq3_q8_multi_kernel(const iq3_params p, const int8_t * xq, const flo
         }
         return;
     }
-    const uint16_t * base = (const uint16_t *) (p.w + (int64_t) ex * p.w_e + (int64_t) row0 * p.w_r);
+    // [a770] TL: the 16-row tiled layout of the grouped GEMM (ggml-sycl.cpp reorder_qw_iq3_tile16): per (16 rows,
+    // superblock) d [16], qs [8 steps][16 rows][4 u16], aux [8][16][2 u16], in u16
+    const uint16_t * base = (const uint16_t *) (p.w + (int64_t) ex * p.w_e + (TL ? 0 : (int64_t) row0 * p.w_r));
+    const uint32_t   nib  = (uint32_t) (p.K / 256);
     const uint32_t   rs   = (uint32_t) (p.w_r / 2);
     float            acc[R][NT] = {};
     const int        nsb  = (int) (p.K / 32);
@@ -1306,14 +1317,19 @@ static void iq3_q8_multi_kernel(const iq3_params p, const int8_t * xq, const flo
 #pragma unroll
         for (int r = 0; r < R; ++r) {
             const uint32_t o   = r * rs + bo;
-            const uint32_t aux = (uint32_t) base[o + 33 + 2 * ib] | ((uint32_t) base[o + 34 + 2 * ib] << 16);
-            const float    db  = (float) sycl::bit_cast<sycl::half>(base[o]) * (0.5f + (float) (aux >> 28)) * 0.5f;
+            const uint32_t tb  = TL ? (((uint32_t) (row0 + r) >> 4) * nib + (uint32_t) (sb >> 3)) * 784u : 0u;
+            const uint32_t trr = TL ? (uint32_t) (row0 + r) & 15u : 0u;
+            const uint32_t i_d = TL ? tb + trr : o;
+            const uint32_t i_a = TL ? tb + 528u + ib * 32u + trr * 2u : o + 33 + 2 * ib;
+            const uint32_t i_q = TL ? tb + 16u + ib * 64u + trr * 4u : o + 1 + 4 * ib;
+            const uint32_t aux = (uint32_t) base[i_a] | ((uint32_t) base[i_a + 1] << 16);
+            const float    db  = (float) sycl::bit_cast<sycl::half>(base[i_d]) * (0.5f + (float) (aux >> 28)) * 0.5f;
             int            si[NT] = {};
 #pragma unroll
             for (int l = 0; l < 4; ++l) {
                 const uint32_t s7    = (aux >> (7 * l)) & 127u;
                 const uint32_t signs = s7 | ((sycl::popcount(s7) & 1u) << 7);
-                const uint32_t ij    = base[o + 1 + 4 * ib + l];
+                const uint32_t ij    = base[i_q + l];
                 const uint32_t m1    = iq_neg_mask(signs & 15u), m2 = iq_neg_mask(signs >> 4);
                 const uint32_t g1    = grid[ij & 0xFF], g2 = grid[ij >> 8];
                 const uint32_t v1    = (g1 ^ m1) + (m1 & 0x01010101u);
@@ -1346,6 +1362,128 @@ static void iq3_q8_multi_kernel(const iq3_params p, const int8_t * xq, const flo
 }
 }  // namespace
 
+namespace {
+// [a770] IQ3_XXS expert mat-vec on the 16-row tiled layout (ggml-sycl.cpp reorder_qw_iq3_tile16), for NT tokens. A
+// sub-group takes 8 rows, two lanes a row (even / odd sub-blocks of each superblock): the 8 rows' qs of a k step are
+// 64 consecutive bytes, so the sub-group's loads are one cache line (the per-sub-block lanes of iq3_q8_kernel hit 16
+// lines on this layout: decode 58.8 -> 44.7 t/s). NT > 1: the first slot of an expert takes every token that chose it.
+template <int NT>
+static void iq3_tl_kernel(const iq3_params p, const int8_t * xq, const float * xd, int xrows_per_tok, int n_tok,
+                          const sycl::nd_item<2> & it, uint32_t * grid) {
+    const int     slot = it.get_group(0);
+    const int     t    = slot / p.n_slots;
+    const int     e    = slot % p.n_slots;
+    const int32_t ex   = *(const int32_t *) (p.ids + t * p.ids_t + e * p.ids_e);
+    if (NT > 1) {
+        for (int s2 = 0; s2 < slot; ++s2) {
+            const int t2 = s2 / p.n_slots, e2 = s2 % p.n_slots;
+            if (*(const int32_t *) (p.ids + t2 * p.ids_t + e2 * p.ids_e) == ex) {
+                return;
+            }
+        }
+    }
+    for (int i = it.get_local_id(1); i < 256; i += IQ_W * 16) {
+        grid[i] = iq3xxs_grid[i];
+    }
+    sycl::group_barrier(it.get_group());
+    const sycl::sub_group sg   = it.get_sub_group();
+    const int             lane = it.get_local_id(1) % 16;
+    const int             sgi  = it.get_local_id(1) / 16;
+    const int             row0 = (it.get_group(1) * IQ_W + sgi) * 8;
+    if (row0 >= p.N) {
+        return;
+    }
+    const int r8 = lane >> 1, kh = lane & 1;
+    const int row = row0 + r8;
+    int tk_t[NT], tk_e[NT], ntk = 0;
+#pragma unroll
+    for (int k = 0; k < NT; ++k) { tk_t[k] = t; tk_e[k] = e; }
+    if (NT == 1) {
+        ntk = 1;
+    } else {
+        for (int s2 = slot; s2 < n_tok * p.n_slots && ntk < NT; ++s2) {
+            const int t2 = s2 / p.n_slots, e2 = s2 % p.n_slots;
+            if (*(const int32_t *) (p.ids + t2 * p.ids_t + e2 * p.ids_e) == ex) {
+#pragma unroll
+                for (int k = 0; k < NT; ++k) {
+                    if (k == ntk) { tk_t[k] = t2; tk_e[k] = e2; }
+                }
+                ntk++;
+            }
+        }
+    }
+    if (ex < 0) {
+        for (int k = 0; k < ntk; ++k) {
+            float * y = (float *) (p.dst + tk_t[k] * p.d_t + tk_e[k] * p.d_e);
+            if (kh == 0) y[row] = 0.0f;
+        }
+        return;
+    }
+    const int8_t * xqr[NT];
+    const float *  xdr[NT];
+#pragma unroll
+    for (int k = 0; k < NT; ++k) {
+        const int xr = tk_t[k] * xrows_per_tok + (xrows_per_tok == 1 ? 0 : tk_e[k]);
+        xqr[k] = xq + (int64_t) xr * p.K;
+        xdr[k] = xd + (int64_t) xr * (p.K / 32);
+    }
+    const uint8_t * wb  = (const uint8_t *) (p.w + (int64_t) ex * p.w_e);
+    const int       nib = (int) (p.K / 256);
+    const int       rr  = row & 15;
+    float           acc[NT] = {};
+    for (int ib8 = 0; ib8 < nib; ++ib8) {
+        const uint8_t * blk = wb + ((int64_t) (row >> 4) * nib + ib8) * 1568;
+        const float     d   = (float) sycl::bit_cast<sycl::half>(*(const uint16_t *) (blk + rr * 2));
+#pragma unroll
+        for (int jj = 0; jj < 4; ++jj) {
+            const int          j   = jj * 2 + kh;
+            const int          sb  = ib8 * 8 + j;
+            const uint32_t     aux = *(const uint32_t *) (blk + 1056 + j * 64 + rr * 4);
+            const sycl::uint2  qs  = *(const sycl::uint2 *) (blk + 32 + j * 128 + rr * 8);
+            const float        db  = d * (0.5f + (float) (aux >> 28)) * 0.5f;
+            uint32_t           v[8];
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t s7    = (aux >> (7 * l)) & 127u;
+                const uint32_t signs = s7 | ((sycl::popcount(s7) & 1u) << 7);
+                const uint32_t ij    = (l < 2 ? qs[0] : qs[1]) >> (16 * (l & 1));
+                const uint32_t g1    = grid[ij & 0xFF];
+                const uint32_t g2    = grid[(ij >> 8) & 0xFF];
+                const uint32_t m1    = iq_neg_mask(signs & 15u);
+                const uint32_t m2    = iq_neg_mask(signs >> 4);
+                v[2 * l]     = (g1 ^ m1) + (m1 & 0x01010101u);
+                v[2 * l + 1] = (g2 ^ m2) + (m2 & 0x01010101u);
+            }
+#pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                if (k < ntk) {
+                    const sycl::uint4 qa = *(const sycl::uint4 *) (xqr[k] + sb * 32);
+                    const sycl::uint4 qb = *(const sycl::uint4 *) (xqr[k] + sb * 32 + 16);
+                    int si = 0;
+                    si = ggml_sycl_dp4a((int) v[0], (int) qa[0], si);
+                    si = ggml_sycl_dp4a((int) v[1], (int) qa[1], si);
+                    si = ggml_sycl_dp4a((int) v[2], (int) qa[2], si);
+                    si = ggml_sycl_dp4a((int) v[3], (int) qa[3], si);
+                    si = ggml_sycl_dp4a((int) v[4], (int) qb[0], si);
+                    si = ggml_sycl_dp4a((int) v[5], (int) qb[1], si);
+                    si = ggml_sycl_dp4a((int) v[6], (int) qb[2], si);
+                    si = ggml_sycl_dp4a((int) v[7], (int) qb[3], si);
+                    acc[k] += db * xdr[k][sb] * (float) si;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int k = 0; k < NT; ++k) {
+        const float v = acc[k] + sycl::permute_group_by_xor(sg, acc[k], 1);
+        if (k < ntk && kh == 0) {
+            float * y = (float *) (p.dst + tk_t[k] * p.d_t + tk_e[k] * p.d_e);
+            y[row] = v;
+        }
+    }
+}
+}  // namespace
+
 bool ggml_sycl_iq3xxs_mmvq_id_q8(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -1354,9 +1492,8 @@ bool ggml_sycl_iq3xxs_mmvq_id_q8(ggml_backend_sycl_context & ctx, ggml_tensor * 
     if (mode != 3 || src0->type != GGML_TYPE_IQ3_XXS) {
         return false;
     }
-    if (src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder) {
-        return false;
-    }
+    // [a770] reordered = the 16-row tiled layout (ggml-sycl.cpp reorder_qw_iq3_tile16)
+    const bool tl = src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder;
     static const int RR = getenv("GGML_SYCL_IQ3_R") ? atoi(getenv("GGML_SYCL_IQ3_R")) : 8;
     const int R = RR;
     if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || ids->ne[1] > 8 ||
@@ -1388,6 +1525,33 @@ bool ggml_sycl_iq3xxs_mmvq_id_q8(ggml_backend_sycl_context & ctx, ggml_tensor * 
     const float *  dp = d.get();
     const int64_t n_slots = ids->ne[0] * ids->ne[1];
     const int     n_tok   = (int) ids->ne[1];
+    // the row-lane kernel measured slower than iq3_q8_kernel<R, true> (57.8 vs 59.0 t/s): GGML_SYCL_IQ3_TLK=1 only
+    static const bool tl_rows = getenv("GGML_SYCL_IQ3_TLK") && atoi(getenv("GGML_SYCL_IQ3_TLK"));
+    if (tl && tl_rows && src0->ne[1] % 8 == 0) {
+        const int64_t n_wgt = (p.N + IQ_W * 8 - 1) / (IQ_W * 8);
+        auto launch_tl = [&](auto nt_tag) {
+            constexpr int NT = decltype(nt_tag)::value;
+            ctx.stream()->submit([&](sycl::handler & cgh) {
+                sycl::local_accessor<uint32_t, 1> grid(sycl::range<1>(256), cgh);
+                cgh.parallel_for(
+                    sycl::nd_range<2>(sycl::range<2>(n_slots, n_wgt * IQ_W * 16), sycl::range<2>(1, IQ_W * 16)),
+                    [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+                        iq3_tl_kernel<NT>(p, qp, dp, xrows_per_tok, n_tok, it,
+                                          grid.get_multi_ptr<sycl::access::decorated::no>().get());
+                    });
+            });
+        };
+        if (n_tok == 1) {
+            launch_tl(std::integral_constant<int, 1>{});
+        } else if (n_tok == 2) {
+            launch_tl(std::integral_constant<int, 2>{});
+        } else if (n_tok <= 4) {
+            launch_tl(std::integral_constant<int, 4>{});
+        } else {
+            launch_tl(std::integral_constant<int, 8>{});
+        }
+        return true;
+    }
     if (n_tok > 1 && n_tok <= 4) {  // one read of an expert's weights for all the tokens that selected it
         auto launch = [&](auto nt_tag, auto r_tag) {
             constexpr int NT = decltype(nt_tag)::value;
@@ -1398,8 +1562,13 @@ bool ggml_sycl_iq3xxs_mmvq_id_q8(ggml_backend_sycl_context & ctx, ggml_tensor * 
                 cgh.parallel_for(
                     sycl::nd_range<2>(sycl::range<2>(n_slots, n_wgm * IQ_W * 16), sycl::range<2>(1, IQ_W * 16)),
                     [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
-                        iq3_q8_multi_kernel<RR2, NT>(p, qp, dp, xrows_per_tok, n_tok, it,
-                                                    grid.get_multi_ptr<sycl::access::decorated::no>().get());
+                        if (tl) {
+                            iq3_q8_multi_kernel<RR2, NT, true>(p, qp, dp, xrows_per_tok, n_tok, it,
+                                                               grid.get_multi_ptr<sycl::access::decorated::no>().get());
+                        } else {
+                            iq3_q8_multi_kernel<RR2, NT>(p, qp, dp, xrows_per_tok, n_tok, it,
+                                                        grid.get_multi_ptr<sycl::access::decorated::no>().get());
+                        }
                     });
             });
         };
@@ -1417,7 +1586,17 @@ bool ggml_sycl_iq3xxs_mmvq_id_q8(ggml_backend_sycl_context & ctx, ggml_tensor * 
             sycl::nd_range<2>(sycl::range<2>(n_slots, n_wg * IQ_W * 16), sycl::range<2>(1, IQ_W * 16)),
             [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
                 uint32_t * gp = grid.get_multi_ptr<sycl::access::decorated::no>().get();
-                if (R == 16) {
+                if (tl) {
+                    if (R == 16) {
+                        iq3_q8_kernel<16, true>(p, qp, dp, xrows_per_tok, it, gp);
+                    } else if (R == 8) {
+                        iq3_q8_kernel<8, true>(p, qp, dp, xrows_per_tok, it, gp);
+                    } else if (R == 2) {
+                        iq3_q8_kernel<2, true>(p, qp, dp, xrows_per_tok, it, gp);
+                    } else {
+                        iq3_q8_kernel<4, true>(p, qp, dp, xrows_per_tok, it, gp);
+                    }
+                } else if (R == 16) {
                     iq3_q8_kernel<16>(p, qp, dp, xrows_per_tok, it, gp);
                 } else if (R == 8) {
                     iq3_q8_kernel<8>(p, qp, dp, xrows_per_tok, it, gp);
