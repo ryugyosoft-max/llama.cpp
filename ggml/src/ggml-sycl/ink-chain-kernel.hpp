@@ -340,10 +340,11 @@ template <bool PROF> struct attn_prep_kernel_t {
 using attn_prep_kernel = attn_prep_kernel_t<false>;
 
 // ---- the depth mix of a residual stream, with the short convolution before it and the norm after it -------------
-//   x   = [resid +] (cur + conv(past, cur)) * conv_scale, the conv state store          (or x read as it is)
-//   v   = x / sqrt(mean(x^2) + eps1)
-//   a   = softmax(sm_scale * [stack_0 . q, .., stack_nb-1 . q, v . q])
-//   dst = norm(sum a_i stack_i + a_nb v) * nw,   norm(y) = y / sqrt(mean(y^2) + eps2)   (or the sum itself)
+//   x     = [resid +] (cur + conv(past, cur)) * conv_scale, the conv state store          (or x read as it is)
+//   v     = x / sqrt(mean(x^2) + eps1)
+//   a_j   = softmax(sm_scale * [stack_0 . q_j, .., stack_nb-1 . q_j, v . q_j])           for each of the nq queries
+//   m_j   = sum a_ji stack_i + a_j,nb v
+//   dst_j = norm(m_j) * nw_j,   norm(y) = y / sqrt(mean(y^2) + eps2)                      (tail; else dst_j = m_j)
 // One work-group of C / 64 threads (at most 48: more do not get a working barrier on DG2), 64 channels each, two
 // barriers for the two reductions over all channels.
 struct mix_par {
@@ -355,20 +356,21 @@ struct mix_par {
     const float * x_in   = nullptr;  // [C]
     float *       x_out  = nullptr;  // [C] or null
     const float * stack  = nullptr;  // [C, nb]
-    const float * query  = nullptr;  // [C]
+    const float * query  = nullptr;  // [C, nq]
     float *       nc_out = nullptr;  // [C] or null: v
-    const float * nw     = nullptr;  // [C]
-    float *       dst    = nullptr;  // [C]
-    float *       dst2   = nullptr;  // without the norm: up to two more copies of the mix
+    const float * nw[4]  = { nullptr, nullptr, nullptr, nullptr };  // [C] each (tail)
+    float *       dst[4] = { nullptr, nullptr, nullptr, nullptr };  // [C] each, null: not wanted
+    float *       dst2   = nullptr;  // up to two more copies of m_0
     float *       dst3   = nullptr;
-    int32_t       tail   = 1;        // 0: dst is the mix itself (no norm, no nw)
+    int32_t       tail   = 1;
+    int32_t       normed = 0;        // x_in is v already
     float         conv_scale = 1.0f, sm_scale = 1.0f, eps1 = 0.0f, eps2 = 0.0f;
-    int32_t       C = 0, nb = 0, nt = 0;
+    int32_t       C = 0, nb = 0, nq = 1, nt = 0;
 };
 
-// SLM (bytes): 8 rows of partial sums, one float per thread, at 256 k; the partial sums of the second reduction at
-// 2048; 192 floats per thread for the window of the convolution at 4096 + 768 t
-constexpr int MX_R1 = 0, MX_R2 = 2048, MX_PST = 4096, MX_SLM = 4096 + 768 * 48;
+// SLM (bytes): up to 32 rows of partial sums, one float per thread, at 256 k (see row_xq, row_sq);
+// 4 rows for the second reduction at 8192; 192 floats per thread for the window of the convolution at 9216 + 768 t
+constexpr int MX_R1 = 0, MX_R2 = 8192, MX_PST = 9216, MX_SLM = 9216 + 768 * 48;
 
 ESIMD_INLINE float ch_sum64(esimd::simd<float, 64> v) {
     using namespace esimd;
@@ -388,7 +390,11 @@ ESIMD_INLINE float ch_rowsum(int off, int nt) {
     return ch_sum16(c + b);
 }
 
-template <bool PROF> struct mix_kernel_t {
+// NQ: 1, or 4 for any number of queries up to 4
+template <bool PROF, int NQ> struct mix_kernel_t {
+    static constexpr int PW = NQ == 1 ? 8 : 32;  // rows of partial sums: x.x, x.q_j, stack_i.q_j
+    static constexpr int row_xq(int j) { return 1 + j; }
+    static constexpr int row_sq(int i, int j) { return NQ == 1 ? 2 + i : 8 + 4 * i + j; }
     mix_par    M;
     uint64_t * prof = nullptr;
 
@@ -401,12 +407,15 @@ template <bool PROF> struct mix_kernel_t {
         const bool               p0   = PROF && t == 0;
         const simd<uint32_t, 16> off12(0, 12);
         CH_STAMP(p0, 0);
-        simd<float, 64> q  = block_load<float, 64>(M.query + c0, lp);
-        simd<float, 64> nw = block_load<float, 64>(M.nw + c0, simd_mask<1>(M.tail != 0), simd<float, 64>(0.0f), lp);
-        simd<float, 64> st[4];
+        simd<float, 64> q[NQ], nw[NQ], st[4];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            st[i] = block_load<float, 64>(M.stack + i * M.C + c0, simd_mask<1>(i < M.nb), simd<float, 64>(0.0f), lp);
+        for (int j = 0; j < NQ; ++j) {
+            q[j]  = block_load<float, 64>(M.query + j * M.C + c0, simd_mask<1>(j < M.nq), simd<float, 64>(0.0f), lp);
+            nw[j] = block_load<float, 64>(M.nw[j] + c0, simd_mask<1>(M.tail != 0 && j < M.nq), simd<float, 64>(0.0f), lp);
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            st[j] = block_load<float, 64>(M.stack + j * M.C + c0, simd_mask<1>(j < M.nb), simd<float, 64>(0.0f), lp);
         }
         simd<float, 64>  x  = 0.0f, cu = 0.0f;
         simd<float, 208> PA = 0.0f;  // the old window of the 64 channels (192 floats) and a pad
@@ -442,46 +451,75 @@ template <bool PROF> struct mix_kernel_t {
         } else {
             x = block_load<float, 64>(M.x_in + c0, lp);
         }
-        // partial sums: 0 x.q, 1..4 stack_i.q, 5 x.x
-        simd<float, 8> pv = 0.0f;
-        pv[0]             = ch_sum64(x * q);
+        simd<float, PW> pv = 0.0f;
+        pv[0]              = ch_sum64(x * x);
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            pv[1 + i] = ch_sum64(st[i] * q);
+        for (int j = 0; j < NQ; ++j) {
+            if (NQ == 1 || j < M.nq) {
+                pv[row_xq(j)] = ch_sum64(x * q[j]);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    if (NQ == 1 || i < M.nb) {
+                        pv[row_sq(i, j)] = ch_sum64(st[i] * q[j]);
+                    }
+                }
+            }
         }
-        pv[5] = ch_sum64(x * x);
-        slm_scatter<float, 8>(simd<uint32_t, 8>(0u, 256u) + (uint32_t) (MX_R1 + 4 * t), pv);
+        slm_scatter<float, PW>(simd<uint32_t, PW>(0u, 256u) + (uint32_t) (MX_R1 + 4 * t), pv);
         CH_STAMP(p0, 1);
         barrier();
         CH_STAMP(p0, 2);
-        simd<float, 8> S = 0.0f;
+        const float     inv1 = M.normed ? 1.0f : 1.0f / ch_sqrt(ch_rowsum(MX_R1, M.nt) / (float) M.C + M.eps1);
+        simd<float, 64> mx[NQ];
 #pragma unroll
-        for (int k = 0; k < 6; ++k) {
-            S[k] = ch_rowsum(MX_R1 + 256 * k, M.nt);
+        for (int j = 0; j < NQ; ++j) {
+            mx[j] = 0.0f;
+            if (NQ == 1 || j < M.nq) {
+                simd<float, 8> z = 0.0f;
+                z[0]             = ch_rowsum(MX_R1 + 256 * row_xq(j), M.nt) * inv1;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    if (NQ == 1 || i < M.nb) {
+                        z[1 + i] = ch_rowsum(MX_R1 + 256 * row_sq(i, j), M.nt);
+                    }
+                }
+                z = z * M.sm_scale;
+                z.merge(simd<float, 8>(-1e30f), simd<int, 8>(0, 1) > M.nb);
+                const float    zm = hmax<float>(z);
+                simd<float, 8> e  = esimd::exp(simd<float, 8>(z - zm));
+                simd<float, 4> e4 = e.template select<4, 1>(0) + e.template select<4, 1>(4);
+                const float    es = ((float) e4[0] + (float) e4[1]) + ((float) e4[2] + (float) e4[3]);
+                simd<float, 8> a  = e * (1.0f / es);
+                mx[j] = (x * ((float) a[0] * inv1) + st[0] * (float) a[1]) + (st[1] * (float) a[2] + st[2] * (float) a[3]) + st[3] * (float) a[4];
+            }
         }
-        const float    inv1 = 1.0f / ch_sqrt((float) S[5] / (float) M.C + M.eps1);
-        simd<float, 8> z    = S * M.sm_scale;
-        z[0]                = (float) z[0] * inv1;
-        z.merge(simd<float, 8>(-1e30f), simd<int, 8>(0, 1) > M.nb);
-        const float    zm = hmax<float>(z);
-        simd<float, 8> e  = esimd::exp(simd<float, 8>(z - zm));
-        simd<float, 4> e4 = e.template select<4, 1>(0) + e.template select<4, 1>(4);
-        const float    es = ((float) e4[0] + (float) e4[1]) + ((float) e4[2] + (float) e4[3]);
-        simd<float, 8> a  = e * (1.0f / es);
-        const float    b  = (float) a[0] * inv1;
-        simd<float, 64> mixed = (x * b + st[0] * (float) a[1]) + (st[1] * (float) a[2] + st[2] * (float) a[3]) + st[3] * (float) a[4];
         block_store<float, 64>(M.nc_out + c0, x * inv1, simd_mask<1>(M.nc_out != nullptr), sp);
         if (M.tail) {
-            slm_block_store<float, 1>(MX_R2 + 4 * t, simd<float, 1>(ch_sum64(mixed * mixed)));
+            simd<float, 4> p2 = 0.0f;
+#pragma unroll
+            for (int j = 0; j < NQ; ++j) {
+                if (NQ == 1 || j < M.nq) {
+                    p2[j] = ch_sum64(mx[j] * mx[j]);
+                }
+            }
+            slm_scatter<float, 4>(simd<uint32_t, 4>(0u, 256u) + (uint32_t) (MX_R2 + 4 * t), p2, simd<int, 4>(0, 1) < NQ);
             CH_STAMP(p0, 3);
             barrier();
             CH_STAMP(p0, 4);
-            const float inv2 = 1.0f / ch_sqrt(ch_rowsum(MX_R2, M.nt) / (float) M.C + M.eps2);
-            block_store<float, 64>(M.dst + c0, mixed * nw * inv2, sp);
+#pragma unroll
+            for (int j = 0; j < NQ; ++j) {
+                if (NQ == 1 || j < M.nq) {
+                    const float inv2 = 1.0f / ch_sqrt(ch_rowsum(MX_R2 + 256 * j, M.nt) / (float) M.C + M.eps2);
+                    block_store<float, 64>(M.dst[j] + c0, mx[j] * nw[j] * inv2, simd_mask<1>(M.dst[j] != nullptr), sp);
+                }
+            }
         } else {
-            block_store<float, 64>(M.dst + c0, mixed, sp);
-            block_store<float, 64>(M.dst2 + c0, mixed, simd_mask<1>(M.dst2 != nullptr), sp);
-            block_store<float, 64>(M.dst3 + c0, mixed, simd_mask<1>(M.dst3 != nullptr), sp);
+#pragma unroll
+            for (int j = 0; j < NQ; ++j) {
+                block_store<float, 64>(M.dst[j] + c0, mx[j], simd_mask<1>(M.dst[j] != nullptr), sp);
+            }
+            block_store<float, 64>(M.dst2 + c0, mx[0], simd_mask<1>(M.dst2 != nullptr), sp);
+            block_store<float, 64>(M.dst3 + c0, mx[0], simd_mask<1>(M.dst3 != nullptr), sp);
         }
         if (conv) {
             // the state: the stored values one float up, then cur into every third place (stores of one thread keep
@@ -500,7 +538,6 @@ template <bool PROF> struct mix_kernel_t {
     }
     auto get(syclexp::properties_tag) const { return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
 };
-using mix_kernel = mix_kernel_t<false>;
 #undef CH_STAMP
 
 }  // namespace ink_chain

@@ -82,7 +82,7 @@ struct ch_plan {
     std::vector<int> nodes;  // the chain, in graph order
     std::vector<int> outs;   // nodes whose outputs the chain writes
     attn_prep_kernel attn;
-    mix_kernel       mix;
+    mix_par          mixp;
     int              nwg = 0;
     // for the check: what the chain reads from outside (tensor, reading node) and the other nodes of its span
     std::vector<std::pair<const ggml_tensor *, int>> ext;
@@ -446,7 +446,7 @@ struct ch_planner {
             return nope("users outside");
         }
         for (int k : P.nodes) {
-            if (k > P.last && (!outs.count(g->nodes[k]) || !relocate(g->nodes[k]))) {
+            if (k > P.last && outs.count(g->nodes[k]) && !relocate(g->nodes[k])) {
                 return nope("early output");
             }
         }
@@ -486,7 +486,20 @@ struct ch_planner {
                         return nope("output over an input");
                     }
                 }
+                if (idx(r) >= 0 && S.owner[idx(r)] >= 0 && S.plans[S.owner[idx(r)]].last >= P.last) {
+                    return nope("input from a later chain");
+                }
                 P.ext.push_back({ n->src[s], k });
+            }
+        }
+        for (const ch_plan & o : S.plans) {
+            if (&o == &P || o.last >= P.last) {
+                continue;
+            }
+            for (const auto & e : o.ext) {
+                if (chain.count(root(e.first))) {
+                    return nope("read by an earlier chain");
+                }
             }
         }
         for (int k = P.first; k <= P.last; ++k) {
@@ -495,10 +508,17 @@ struct ch_planner {
                 continue;
             }
             if (S.role[k] != -1) {
-                if (S.role[k] == -2 && S.plans[S.owner[k]].last < P.first) {
-                    continue;  // an output of an earlier chain, written when that one ran
+                // a node of an earlier chain: only what that chain writes matters here, and only where it lands on
+                // something this chain still reads (it is then moved)
+                const ch_plan & o = S.plans[S.owner[k]];
+                if (o.last >= P.first && std::count(o.outs.begin(), o.outs.end(), k)) {
+                    for (const auto & e : P.ext) {
+                        if (overlap(rng(n), rng(e.first)) && k > idx(root(e.first)) && (!relocate(n) || overlap(rng(n), rng(e.first)))) {
+                            return nope("span crosses a chain");
+                        }
+                    }
                 }
-                return nope("span crosses a chain");
+                continue;
             }
             P.between.push_back(k);
             ch_range w     = rng(n);
@@ -671,7 +691,7 @@ struct ch_planner {
     //   [CONCAT CPY SSM_CONV ADD SCALE [ADD(resid)]] RMS_NORM CONCAT(stack, .) MUL_MAT(., query) SOFT_MAX CONT MUL_MAT [CONT] RMS_NORM MUL(w)
     bool mix(const ggml_tensor * sm, ch_plan & P) {
         std::vector<const ggml_tensor *> chain, outs;
-        mix_par &                        M = P.mix.M;
+        mix_par &                        M = P.mixp;
         if (sm->src[1] || f_param(sm, 1) != 0.0f || !sm->src[0]) {
             return nope("mix softmax");
         }
@@ -683,11 +703,36 @@ struct ch_planner {
         const ggml_tensor * query  = sc->src[1];
         if (!node_is(states, GGML_OP_CONCAT) || ggml_get_op_params_i32(states, 0) != 1 || !cont_f32(states) || states->ne[2] != 1 ||
             states->ne[3] != 1 || states->ne[1] < 2 || states->ne[1] > 5 || states->ne[0] % 64 != 0 || states->ne[0] > 64 * 48 ||
-            !leaf(query) || !cont_f32(query) || query->ne[0] != states->ne[0] || ggml_nelements(query) != states->ne[0] ||
-            ggml_nelements(sc) != states->ne[1] || ggml_nelements(sm) != states->ne[1]) {
+            !leaf(query) || !cont_f32(query) || query->ne[0] != states->ne[0] || query->ne[1] < 1 || query->ne[1] > 4 ||
+            ggml_nelements(query) != states->ne[0] * query->ne[1] || ggml_nelements(sc) != states->ne[1] * query->ne[1] ||
+            sc->ne[0] != states->ne[1] || ggml_nelements(sm) != ggml_nelements(sc) || sm->ne[0] != sc->ne[0]) {
+            if (ch_debug() >= 3) {
+                std::string us;
+                const ggml_tensor * mo2 = single_user(sm);
+                for (int k = 0; mo2 && k < g->n_nodes; ++k) {
+                    const ggml_tensor * n = g->nodes[k];
+                    for (int s2 = 0; s2 < GGML_MAX_SRC && n->src[s2] && !is_view_or_noop(n); ++s2) {
+                        if (root(n->src[s2]) == mo2) {
+                            const ggml_tensor * u2 = single_user(n);
+                            const ggml_tensor * u3 = u2 ? single_user(u2) : nullptr;
+                            us += std::string(" ") + ggml_op_desc(n) + ">" + (u2 ? ggml_op_desc(u2) : "?") + ">" + (u3 ? ggml_op_desc(u3) : "?");
+                        }
+                    }
+                }
+                fprintf(stderr, "ink-chain:   mixq at %d: states %s [%lld,%lld] query [%lld,%lld] x from %s; users of the sum:%s\n", idx(sm),
+                        ggml_op_desc(states), (long long) states->ne[0], (long long) states->ne[1], (long long) query->ne[0],
+                        (long long) query->ne[1], states->op == GGML_OP_CONCAT ? ggml_op_desc(root(root(states->src[1])->src[0])) : "-",
+                        us.c_str());
+            }
             return nope("mix states");
         }
-        const int64_t       C     = states->ne[0], n = states->ne[1];
+        const int64_t       C     = states->ne[0], n = states->ne[1], nq = query->ne[1];
+        {
+            static const int maxq = getenv("GGML_SYCL_CHAIN_MAXQ") ? atoi(getenv("GGML_SYCL_CHAIN_MAXQ")) : 4;
+            if (nq > maxq) {
+                return nope("mix queries");
+            }
+        }
         const ggml_tensor * stack = states->src[0];
         const ggml_tensor * nc    = root(states->src[1]);
         if (!cont_f32(stack) || stack->ne[0] != C || ggml_nelements(stack) != C * (n - 1) || !node_is(nc, GGML_OP_RMS_NORM) ||
@@ -703,7 +748,7 @@ struct ch_planner {
                 break;
             }
         }
-        if (!mo || !cont_f32(mo) || ggml_nelements(mo) != C) {
+        if (!mo || !cont_f32(mo) || ggml_nelements(mo) != C * nq || mo->ne[0] != nq) {
             return nope("mix sum");
         }
         const ggml_tensor * ct = mo->src[1];
@@ -711,61 +756,124 @@ struct ch_planner {
             ct->src[0]->nb[0] != (size_t) (4 * C) || ct->src[0]->nb[1] != 4) {
             return nope("mix cont");
         }
-        // the tail: [CONT] RMS_NORM MUL(w); else the mix itself is the result, or up to three CONT copies of it
-        std::vector<const ggml_tensor *> dsts;
-        const ggml_tensor *              n2 = nullptr, * nw = nullptr;
-        {
+        // the tail. One query: [CONT] RMS_NORM MUL(w); else the mix itself is the result, or up to three CONT copies of
+        // it. Several: a CONT of each row, all followed by RMS_NORM MUL(w) or the CONTs are the results.
+        std::vector<const ggml_tensor *> dsts;  // one query: the copies; several: by query (null: unused)
+        const ggml_tensor *              n2 = nullptr;
+        const ggml_tensor *              nws[4] = { nullptr, nullptr, nullptr, nullptr };
+        auto norm_tail = [&](const ggml_tensor * t, const ggml_tensor *& w) -> const ggml_tensor * {
+            const ggml_tensor * fm = t && t->op == GGML_OP_RMS_NORM && cont_f32(t) && t->ne[0] == C && ggml_nelements(t) == C ? single_user(t) : nullptr;
+            if (fm && fm->op == GGML_OP_MUL && cont_f32(fm) && ggml_nelements(fm) == C) {
+                w = root(fm->src[0]) == t ? fm->src[1] : fm->src[0];
+                if (leaf(w) && cont_f32(w) && ggml_nelements(w) == C) {
+                    return fm;
+                }
+            }
+            return nullptr;
+        };
+        if (nq == 1) {
             std::vector<const ggml_tensor *> tc;
             const ggml_tensor *              t = single_user(mo);
             if (t && t->op == GGML_OP_CONT && cont_f32(t) && ggml_nelements(t) == C && ggml_nelements(t->src[0]) == C && cont_f32(t->src[0])) {
                 tc.push_back(t);
                 t = single_user(t);
             }
-            const ggml_tensor * fm = t && t->op == GGML_OP_RMS_NORM && cont_f32(t) && t->ne[0] == C && ggml_nelements(t) == C ? single_user(t) : nullptr;
-            if (fm && fm->op == GGML_OP_MUL && cont_f32(fm) && ggml_nelements(fm) == C) {
-                const ggml_tensor * w = root(fm->src[0]) == t ? fm->src[1] : fm->src[0];
-                if (leaf(w) && cont_f32(w) && ggml_nelements(w) == C) {
-                    n2 = t;
-                    nw = w;
-                    tc.push_back(n2);
-                    tc.push_back(fm);
-                    dsts.push_back(fm);
-                    chain.insert(chain.end(), tc.begin(), tc.end());
-                }
+            if (const ggml_tensor * fm = norm_tail(t, nws[0])) {
+                n2 = t;
+                tc.push_back(n2);
+                tc.push_back(fm);
+                dsts.push_back(fm);
+                chain.insert(chain.end(), tc.begin(), tc.end());
             }
-        }
-        if (!n2) {
-            // all users are CONT copies (at most three)?
-            bool all_cont = true;
-            for (int k = 0; k < g->n_nodes; ++k) {
-                const ggml_tensor * u = g->nodes[k];
-                for (int s2 = 0; s2 < GGML_MAX_SRC && u->src[s2] && !is_view_or_noop(u); ++s2) {
-                    if (root(u->src[s2]) == mo) {
-                        if (u->op == GGML_OP_CONT && cont_f32(u) && ggml_nelements(u) == C && ggml_nelements(u->src[0]) == C &&
-                            cont_f32(u->src[0]) && dsts.size() < 3) {
-                            dsts.push_back(u);
-                        } else {
-                            all_cont = false;
+            if (!n2) {
+                // all users are CONT copies (at most three)?
+                bool all_cont = true;
+                for (int k = 0; k < g->n_nodes; ++k) {
+                    const ggml_tensor * u = g->nodes[k];
+                    for (int s2 = 0; s2 < GGML_MAX_SRC && u->src[s2] && !is_view_or_noop(u); ++s2) {
+                        if (root(u->src[s2]) == mo) {
+                            if (u->op == GGML_OP_CONT && cont_f32(u) && ggml_nelements(u) == C && ggml_nelements(u->src[0]) == C &&
+                                cont_f32(u->src[0]) && dsts.size() < 3) {
+                                dsts.push_back(u);
+                            } else {
+                                all_cont = false;
+                            }
                         }
                     }
                 }
+                if (!all_cont || dsts.empty()) {
+                    dsts.assign(1, mo);
+                } else {
+                    chain.insert(chain.end(), dsts.begin(), dsts.end());
+                }
             }
-            if (!all_cont || dsts.empty()) {
-                dsts.assign(1, mo);
-            } else {
-                chain.insert(chain.end(), dsts.begin(), dsts.end());
+        } else {
+            const ggml_tensor * cts[4] = { nullptr, nullptr, nullptr, nullptr };
+            for (int k = 0; k < g->n_nodes; ++k) {
+                const ggml_tensor * u = g->nodes[k];
+                for (int s2 = 0; s2 < GGML_MAX_SRC && u->src[s2] && !is_view_or_noop(u); ++s2) {
+                    if (root(u->src[s2]) != mo) {
+                        continue;
+                    }
+                    const ggml_tensor * v  = u->src[s2];
+                    const ptrdiff_t     of = (const char *) v->data - (const char *) mo->data;
+                    if (u->op != GGML_OP_CONT || !cont_f32(u) || ggml_nelements(u) != C || v->ne[0] != 1 || v->ne[1] != C ||
+                        ggml_nelements(v) != C || v->nb[1] != (size_t) (4 * nq) || of < 0 || of % 4 != 0 || of / 4 >= nq || cts[of / 4]) {
+                        return nope("mix rows");
+                    }
+                    cts[of / 4] = u;
+                }
+            }
+            const ggml_tensor * fms[4] = { nullptr, nullptr, nullptr, nullptr };
+            bool                all_norm = true;
+            for (int j = 0; j < nq; ++j) {
+                if (cts[j]) {
+                    const ggml_tensor * t = single_user(cts[j]);
+                    fms[j]                = norm_tail(t, nws[j]);
+                    all_norm              = all_norm && fms[j] && (!n2 || f_param(t, 0) == f_param(n2, 0));
+                    n2                    = fms[j] ? t : n2;
+                }
+            }
+            if (!all_norm) {
+                n2 = nullptr;
+            }
+            for (int j = 0; j < nq; ++j) {
+                dsts.push_back(!cts[j] ? nullptr : n2 ? fms[j] : cts[j]);
+                if (cts[j]) {
+                    chain.push_back(cts[j]);
+                    if (n2) {
+                        chain.push_back(single_user(cts[j]));
+                        chain.push_back(fms[j]);
+                    }
+                }
             }
         }
-        for (const ggml_tensor * c : { sm, sc, states, nc, mo, ct }) {
+        // the normalised x may be another chain's already (the mix of the loop messages reads the same one)
+        const bool normed = S.role[idx(nc)] != -1;
+        for (const ggml_tensor * c : { sm, sc, states, mo, ct }) {
             chain.push_back(c);
         }
-        outs.insert(outs.end(), dsts.begin(), dsts.end());
+        if (!normed) {
+            chain.push_back(nc);
+        }
+        const ggml_tensor * first_dst = nullptr;
+        int                 n_dst     = 0;
+        for (const ggml_tensor * d : dsts) {
+            if (d) {
+                outs.push_back(d);
+                n_dst++;
+                first_dst = !first_dst || idx(d) < idx(first_dst) ? d : first_dst;
+            }
+        }
+        if (!n_dst) {
+            return nope("mix unused");
+        }
         // the front: x = [resid +] conv, or anything
         const ggml_tensor * x     = root(nc->src[0]);
         const ggml_tensor * resid = nullptr;
         conv_t              cv;
         bool                has_conv = false;
-        {
+        if (!normed) {
             std::vector<const ggml_tensor *> cc;
             if (node_is(x, GGML_OP_ADD) && cont_f32(x) && ggml_nelements(x) == C) {
                 for (int s = 0; s < 2 && !has_conv; ++s) {
@@ -794,12 +902,14 @@ struct ch_planner {
         if (x_out) {
             outs.push_back(x);
         }
-        const bool nc_out = used_outside(nc, chain);
+        const bool nc_out = !normed && used_outside(nc, chain);
         if (nc_out) {
             outs.push_back(nc);
         }
         M.C          = (int32_t) C;
         M.nb         = (int32_t) (n - 1);
+        M.nq         = (int32_t) nq;
+        M.normed     = normed;
         M.nt         = (int32_t) (C / 64);
         M.sm_scale   = f_param(sm, 0);
         M.eps1       = f_param(nc, 0);
@@ -809,11 +919,12 @@ struct ch_planner {
         M.taps       = has_conv ? derive(cv.w, 0) : nullptr;
         P.kind       = 2;
         P.nwg        = 1;
-        if (!finish(chain, outs, P, dsts.size() > 1 ? dsts[0] : nullptr)) {
+        if (!finish(chain, outs, P, n_dst > 1 ? first_dst : nullptr)) {
             return false;
         }
-        const ggml_tensor * xin = nc->src[0];
-        fill.push_back([&M, has_conv, cv, resid, x, x_out, xin, stack, query, nc, nc_out, nw, dsts]() {
+        const ggml_tensor * xin = normed ? states->src[1] : nc->src[0];
+        const std::vector<const ggml_tensor *> nwv(nws, nws + 4);
+        fill.push_back([&M, has_conv, cv, resid, x, x_out, xin, stack, query, nc, nc_out, nwv, dsts, nq]() {
             M.cur    = has_conv ? (const float *) cv.cur->data : nullptr;
             M.past   = has_conv ? (const float *) cv.past->data : nullptr;
             M.state  = has_conv ? (float *) cv.cpy->data : nullptr;
@@ -823,10 +934,15 @@ struct ch_planner {
             M.stack  = (const float *) stack->data;
             M.query  = (const float *) query->data;
             M.nc_out = nc_out ? (float *) nc->data : nullptr;
-            M.nw     = nw ? (const float *) nw->data : nullptr;
-            M.dst    = (float *) dsts[0]->data;
-            M.dst2   = dsts.size() > 1 ? (float *) dsts[1]->data : nullptr;
-            M.dst3   = dsts.size() > 2 ? (float *) dsts[2]->data : nullptr;
+            for (int j = 0; j < 4; ++j) {
+                M.nw[j]  = nwv[j] ? (const float *) nwv[j]->data : nullptr;
+                M.dst[j] = nq > 1 && j < (int) dsts.size() && dsts[j] ? (float *) dsts[j]->data : nullptr;
+            }
+            if (nq == 1) {
+                M.dst[0] = (float *) dsts[0]->data;
+                M.dst2   = dsts.size() > 1 ? (float *) dsts[1]->data : nullptr;
+                M.dst3   = dsts.size() > 2 ? (float *) dsts[2]->data : nullptr;
+            }
         });
         return true;
     }
@@ -884,9 +1000,13 @@ void run(dpct::queue_ptr q, const ch_plan & P) {
         if (!dev) {
             dev = sycl::malloc_device<uint64_t>(64, *g_ch.upq);
         }
-        mix_kernel_t<true> kp{ P.mix.M, dev };
         q->wait();
-        q->parallel_for(sycl::nd_range<1>((size_t) P.mix.M.nt, (size_t) P.mix.M.nt), kp).wait();
+        const sycl::nd_range<1> r((size_t) P.mixp.nt, (size_t) P.mixp.nt);
+        if (P.mixp.nq == 1) {
+            q->parallel_for(r, mix_kernel_t<true, 1>{ P.mixp, dev }).wait();
+        } else {
+            q->parallel_for(r, mix_kernel_t<true, 4>{ P.mixp, dev }).wait();
+        }
         uint64_t h[8];
         q->memcpy(h, dev, sizeof(h)).wait();
         for (int k = 0; k < 5; ++k) {
@@ -905,7 +1025,12 @@ void run(dpct::queue_ptr q, const ch_plan & P) {
     if (P.kind == 1) {
         q->parallel_for(sycl::nd_range<1>((size_t) P.nwg * CH_W, CH_W), P.attn);
     } else if (P.kind == 2) {
-        q->parallel_for(sycl::nd_range<1>((size_t) P.mix.M.nt, (size_t) P.mix.M.nt), P.mix);
+        const sycl::nd_range<1> r((size_t) P.mixp.nt, (size_t) P.mixp.nt);
+        if (P.mixp.nq == 1) {
+            q->parallel_for(r, mix_kernel_t<false, 1>{ P.mixp, nullptr });
+        } else {
+            q->parallel_for(r, mix_kernel_t<false, 4>{ P.mixp, nullptr });
+        }
     }
 }
 
