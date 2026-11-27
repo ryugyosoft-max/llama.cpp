@@ -1557,20 +1557,23 @@ bool ggml_sycl_iq3xxs_mmvq_id_q8(ggml_backend_sycl_context & ctx, ggml_tensor * 
             constexpr int NT = decltype(nt_tag)::value;
             constexpr int RR2 = decltype(r_tag)::value;
             const int64_t n_wgm = (p.N + IQ_W * RR2 - 1) / (IQ_W * RR2);
-            ctx.stream()->submit([&](sycl::handler & cgh) {
-                sycl::local_accessor<uint32_t, 1> grid(sycl::range<1>(256), cgh);
-                cgh.parallel_for(
-                    sycl::nd_range<2>(sycl::range<2>(n_slots, n_wgm * IQ_W * 16), sycl::range<2>(1, IQ_W * 16)),
-                    [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
-                        if (tl) {
-                            iq3_q8_multi_kernel<RR2, NT, true>(p, qp, dp, xrows_per_tok, n_tok, it,
-                                                               grid.get_multi_ptr<sycl::access::decorated::no>().get());
-                        } else {
-                            iq3_q8_multi_kernel<RR2, NT>(p, qp, dp, xrows_per_tok, n_tok, it,
-                                                        grid.get_multi_ptr<sycl::access::decorated::no>().get());
-                        }
-                    });
-            });
+            auto go = [&](auto tl_tag) {
+                constexpr bool TLv = decltype(tl_tag)::value;
+                ctx.stream()->submit([&](sycl::handler & cgh) {
+                    sycl::local_accessor<uint32_t, 1> grid(sycl::range<1>(256), cgh);
+                    cgh.parallel_for(
+                        sycl::nd_range<2>(sycl::range<2>(n_slots, n_wgm * IQ_W * 16), sycl::range<2>(1, IQ_W * 16)),
+                        [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+                            iq3_q8_multi_kernel<RR2, NT, TLv>(p, qp, dp, xrows_per_tok, n_tok, it,
+                                                              grid.get_multi_ptr<sycl::access::decorated::no>().get());
+                        });
+                });
+            };
+            if (tl) {
+                go(std::true_type{});
+            } else {
+                go(std::false_type{});
+            }
         };
         if (n_tok == 2) {
             launch(std::integral_constant<int, 2>{}, std::integral_constant<int, 4>{});
@@ -1580,32 +1583,34 @@ bool ggml_sycl_iq3xxs_mmvq_id_q8(ggml_backend_sycl_context & ctx, ggml_tensor * 
         return true;
     }
     const int64_t n_wg    = (p.N + IQ_W * R - 1) / (IQ_W * R);
-    ctx.stream()->submit([&](sycl::handler & cgh) {
-        sycl::local_accessor<uint32_t, 1> grid(sycl::range<1>(256), cgh);
-        cgh.parallel_for(
-            sycl::nd_range<2>(sycl::range<2>(n_slots, n_wg * IQ_W * 16), sycl::range<2>(1, IQ_W * 16)),
-            [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
-                uint32_t * gp = grid.get_multi_ptr<sycl::access::decorated::no>().get();
-                if (tl) {
-                    if (R == 16) {
-                        iq3_q8_kernel<16, true>(p, qp, dp, xrows_per_tok, it, gp);
-                    } else if (R == 8) {
-                        iq3_q8_kernel<8, true>(p, qp, dp, xrows_per_tok, it, gp);
-                    } else if (R == 2) {
-                        iq3_q8_kernel<2, true>(p, qp, dp, xrows_per_tok, it, gp);
-                    } else {
-                        iq3_q8_kernel<4, true>(p, qp, dp, xrows_per_tok, it, gp);
-                    }
-                } else if (R == 16) {
-                    iq3_q8_kernel<16>(p, qp, dp, xrows_per_tok, it, gp);
-                } else if (R == 8) {
-                    iq3_q8_kernel<8>(p, qp, dp, xrows_per_tok, it, gp);
-                } else if (R == 2) {
-                    iq3_q8_kernel<2>(p, qp, dp, xrows_per_tok, it, gp);
-                } else {
-                    iq3_q8_kernel<4>(p, qp, dp, xrows_per_tok, it, gp);
-                }
-            });
-    });
+    auto go1 = [&](auto r_tag, auto tl_tag) {
+        constexpr int  RV  = decltype(r_tag)::value;
+        constexpr bool TLv = decltype(tl_tag)::value;
+        ctx.stream()->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<uint32_t, 1> grid(sycl::range<1>(256), cgh);
+            cgh.parallel_for(
+                sycl::nd_range<2>(sycl::range<2>(n_slots, n_wg * IQ_W * 16), sycl::range<2>(1, IQ_W * 16)),
+                [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+                    iq3_q8_kernel<RV, TLv>(p, qp, dp, xrows_per_tok, it,
+                                           grid.get_multi_ptr<sycl::access::decorated::no>().get());
+                });
+        });
+    };
+    auto go_r = [&](auto tl_tag) {
+        if (R == 16) {
+            go1(std::integral_constant<int, 16>{}, tl_tag);
+        } else if (R == 8) {
+            go1(std::integral_constant<int, 8>{}, tl_tag);
+        } else if (R == 2) {
+            go1(std::integral_constant<int, 2>{}, tl_tag);
+        } else {
+            go1(std::integral_constant<int, 4>{}, tl_tag);
+        }
+    };
+    if (tl) {
+        go_r(std::true_type{});
+    } else {
+        go_r(std::false_type{});
+    }
     return true;
 }
