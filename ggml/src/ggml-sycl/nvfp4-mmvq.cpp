@@ -479,7 +479,7 @@ bool ggml_sycl_f32_gemv(ggml_backend_sycl_context & ctx, const ggml_tensor * src
 // output: 2.4 ms per 1025 x 24 x 1024 table, this one is bound by its 100 MB of writes.
 namespace {
 constexpr int TB_WG = 256;
-constexpr int TB_C  = 32;
+constexpr int TB_C  = 128;
 template <int R>
 static void f32_k16_rows_launch(sycl::queue & q, const char * a, int64_t a1, int M, const char * b, int64_t b1,
                                 int64_t b2, int N, int B2, const char * s, int64_t s1, int64_t s2, float * y) {
