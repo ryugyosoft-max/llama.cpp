@@ -383,11 +383,13 @@ struct ch_planner {
                         ar->op == GGML_OP_ARANGE && ca->type == GGML_TYPE_I32 && f_param(ar, 0) == 0.0f && f_param(ar, 2) == 1.0f &&
                         f_param(sb, 0) == -1.0f && f_param(sb, 1) == (float) (ar->ne[0] - 1) && so->view_src == ca &&
                         so->view_offs == (size_t) (4 * (ar->ne[0] - 1)) && idx(ca) >= 0 && idx(sb) >= 0 && idx(ar) >= 0 &&
-                        users_of(ca).size() <= 2 && users_of(ca).back() == k && users_of(sb).size() == 1 && users_of(ar).size() == 1) {
+                        users_of(sb).size() == 1 && users_of(ar).size() == 1) {
                         c.cpy = n;
-                        chain.push_back(ca);
-                        chain.push_back(sb);
-                        chain.push_back(ar);
+                        if (users_of(ca).size() <= 2 && users_of(ca).back() == k) {  // its own slot order (else one per graph, computed before)
+                            chain.push_back(ca);
+                            chain.push_back(sb);
+                            chain.push_back(ar);
+                        }
                     }
                     break;
                 }

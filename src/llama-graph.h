@@ -1519,6 +1519,9 @@ struct llm_graph_context {
 
     // store the conv history of the ubatch cells, the last n_cols columns of conv_x {n_cols + n_seq_tokens, channels, n_seqs},
     // at byte offset offs of each row of s, and with n_rs_seq > 0 once per rollback slot of this ubatch
+    // [a770] the rollback slot order {K-1, ..., 0} of the conv state stores, built once per graph (K, tensor)
+    mutable std::pair<int64_t, ggml_tensor *> s_slot_rev_cache = { 0, nullptr };
+
     void build_conv_state_store(
             llm_graph_input_rs * inp,
             ggml_tensor * s,
