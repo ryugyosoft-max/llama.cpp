@@ -39,6 +39,9 @@ struct inkx_params {
     int     n_chunks;
     int64_t n_wg;      // work-groups per chunk
     int     idx_al;    // [a770] idx rows 64-byte aligned: block loads of 16 bins  // per (stream, work-group of WT query blocks): first, last+1 16-key tile with an unmasked key
+    const uint8_t * flags;  // [a770] per (stream, query block of 8, 16-key tile): 1 mask all zero, 2 bins all far,
+                            // 4 mask all -inf (see inkx_flags); nullptr: none
+    int64_t n_tiles;
 };
 
 constexpr int D  = 128;
@@ -146,6 +149,7 @@ template <bool Q8> struct inkx_kernel {
             trow[q] = p.table + (qq * p.H + hh) * p.n_bins;
         }
 
+        const uint8_t * frow = p.flags && active ? p.flags + (is * p.n_qb + qb) * p.n_tiles : nullptr;
         int64_t kt_lo = (int64_t) p.range[2 * wqg] * 16;
         int64_t kt_hi = (int64_t) p.range[2 * wqg + 1] * 16;
         kt_lo = kt_lo > ch * p.chunk ? kt_lo : ch * p.chunk;
@@ -194,9 +198,15 @@ template <bool Q8> struct inkx_kernel {
             if (!active) {
                 continue;
             }
+            // [a770] the tile's flags from the pre-pass: the mask and bin rows are read once per call there, not once
+            // per head here (at 32K keys those reads were 4 GB a call)
+            const int fl = frow ? (int) frow[kt / 16] : 0;
+            if (fl & 4) {
+                continue;
+            }
             // mask of the 8 query rows x 16 keys: one branch for the tile, not one per row
             simd<sycl::half, 8 * 16> mk;  // half: 8 registers, not 16 (the loop spilled)
-            if (p.dbg & 4) {
+            if ((p.dbg & 4) || (fl & 1)) {
                 mk = 0.0f;
             } else if (kt + 16 <= p.n_kv) {
 #pragma unroll
@@ -213,7 +223,7 @@ template <bool Q8> struct inkx_kernel {
                     mk.template select<16, 1>(q * 16) = mh;
                 }
             }
-            if (!(mk > (sycl::half) -INFINITY).any()) {
+            if (!(fl & 1) && !(mk > (sycl::half) -INFINITY).any()) {
                 continue;
             }
             // S^T = K . Q^T for keys kt..kt+7 and kt+8..kt+15
@@ -237,7 +247,9 @@ template <bool Q8> struct inkx_kernel {
                 sc.template select<8, 1>(q * 16)     = st0.template select<8, 8>(q);
                 sc.template select<8, 1>(q * 16 + 8) = st1.template select<8, 8>(q);
             }
-            if (!(p.dbg & 2)) {
+            if (fl & 2) {
+                sc += tex.template replicate_vs_w_hs<8, 1, 16, 0>(0);
+            } else if (!(p.dbg & 2)) {
                 simd<int32_t, 8 * 16> bins = 0;
                 if (p.idx_al && kl == 16) {
 #pragma unroll
@@ -264,7 +276,7 @@ template <bool Q8> struct inkx_kernel {
                     }
                 }
             }
-            {
+            if (!(fl & 1)) {
                 simd<float, 8 * 16> mf = mk;
                 sc += mf;
                 sc.merge(simd<float, 8 * 16>(-INFINITY), mf == -INFINITY);
@@ -423,6 +435,48 @@ static void inkx_range(dpct::queue_ptr q, const sycl::half * mask, int64_t n_kv,
         }
     });
 }
+// [a770] tile flags per (stream, query block of 8, 16-key tile), one work-item each: 1 the 8 x 16 mask values are all
+// zero, 2 the bins are all far_bin, 4 the mask is all -inf. Partial tiles (past n_kv) get no flags.
+static void inkx_flags(dpct::queue_ptr q, const inkx_params p, uint8_t * flags) {
+    const int64_t n   = p.n_stream * p.n_qb * p.n_tiles;
+    const int32_t far = (int32_t) p.n_bins - 1;
+    q->parallel_for(sycl::range<1>((size_t) n), [=](sycl::id<1> id) {
+        const int64_t i   = id[0];
+        const int64_t t   = i % p.n_tiles;
+        const int64_t sb  = i / p.n_tiles;
+        const int64_t qb  = sb % p.n_qb;
+        const int64_t is  = sb / p.n_qb;
+        const int64_t k0  = t * 16;
+        uint8_t       f   = 0;
+        if (k0 + 16 <= p.n_kv) {
+            bool zero = true, ninf = true, far_all = true;
+            const int64_t q0 = qb * 8;
+            const int     nq = (int) (p.n_q - q0 < 8 ? p.n_q - q0 : 8);
+            for (int r = 0; r < nq; ++r) {
+                const sycl::half * mr = p.mask + (is % p.mask_ne3) * p.mask_nb3 + (q0 + r) * p.mask_nb1 + k0;
+                const sycl::vec<uint32_t, 4> * mv = (const sycl::vec<uint32_t, 4> *) mr;
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const sycl::vec<uint32_t, 4> w = mv[j];
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        const uint32_t x = w[c];
+                        zero &= (x & 0x7fff7fffu) == 0;
+                        ninf &= x == 0xfc00fc00u;
+                    }
+                }
+                const int32_t * ir = p.idx + (is * p.n_q + q0 + r) * p.idx_nb1 + k0;
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    far_all &= ir[j] == far;
+                }
+            }
+            f = (zero ? 1 : 0) | (far_all ? 2 : 0) | (ninf ? 4 : 0);
+        }
+        flags[i] = f;
+    });
+}
+
 static void inkx_merge(dpct::queue_ptr q, const inkx_params p) {
     const int64_t n_rows = p.n_stream * p.n_q * p.H;
     q->parallel_for(sycl::nd_range<1>(sycl::range<1>(n_rows * D), sycl::range<1>(D)), [=](sycl::nd_item<1> it) {
@@ -495,6 +549,13 @@ bool ggml_sycl_fattn_ink_xmx(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
     inkx_range(ctx.stream(), p.mask, p.n_kv, p.n_q, p.n_stream, p.mask_nb1, p.mask_nb3, p.mask_ne3, range.get(), n_wq);
     p.range = range.get();
     p.dbg = mode;
+    p.n_tiles = (p.n_kv + 15) / 16;
+    static const bool use_flags = !getenv("GGML_SYCL_FA_INK_FLAGS") || atoi(getenv("GGML_SYCL_FA_INK_FLAGS"));
+    ggml_sycl_pool_alloc<uint8_t> flags(ctx.pool());
+    if (use_flags && mask->nb[1] % 32 == 0) {
+        p.flags = flags.alloc((size_t) p.n_stream * p.n_qb * p.n_tiles);
+        inkx_flags(ctx.stream(), p, (uint8_t *) p.flags);
+    }
     // split the keys when the grid is too small to hide latency (about 4 threads per XVE)
     static const int64_t target = getenv("GGML_SYCL_FA_INK_XMX_THREADS") ? atoll(getenv("GGML_SYCL_FA_INK_XMX_THREADS")) : 2048;
     const int64_t tiles = (p.n_kv + 15) / 16;
