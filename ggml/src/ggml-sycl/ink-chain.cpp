@@ -121,31 +121,31 @@ struct ch_planner {
     // t is the compute node of this op in the graph
     bool node_is(const ggml_tensor * t, ggml_op op) const { return t && t->op == op && idx(t) >= 0; }
 
-    // a derived copy of a weight on the device: kind 0 conv taps as [4][C]; kind RW (16 / 32): a rotation
-    // [n, n] in blocks of RW rows, each [k][RW]
-    const float * derive(const ggml_tensor * w, int kind) {
+    // a derived copy of a weight on the device: kind 0 conv taps as [4][C]; kind 2: a [16, rows] table bias in blocks
+    // of 16 rows, each [k][16], for `extra` rows (zeros past its own)
+    const float * derive(const ggml_tensor * w, int kind, int64_t extra = 0) {
         const auto key = std::make_pair((const void *) w->data, kind);
         auto       it  = S.derived.find(key);
         if (it != S.derived.end()) {
             return it->second;
         }
         const size_t       n = ggml_nelements(w);
-        std::vector<float> h(n), o(n + 64, 0.0f);
+        std::vector<float> h(n), o;
         S.upq->memcpy(h.data(), w->data, n * sizeof(float)).wait();
         if (kind == 0) {
             const size_t C = w->ne[1];
+            o.assign(n + 64, 0.0f);
             for (size_t c = 0; c < C; ++c) {
                 for (size_t j = 0; j < 4; ++j) {
                     o[j * C + c] = h[4 * c + j];
                 }
             }
         } else {
-            const size_t N = w->ne[0], RW = kind;  // y[i] = sum_k w[i * N + k] x[k]
-            for (size_t t = 0; t < N / RW; ++t) {
-                for (size_t k = 0; k < N; ++k) {
-                    for (size_t r = 0; r < RW; ++r) {
-                        o[t * N * RW + k * RW + r] = h[(RW * t + r) * N + k];
-                    }
+            const size_t rows = w->ne[1], nb = ((size_t) extra + 15) / 16;
+            o.assign(nb * 256 + 64, 0.0f);
+            for (size_t r = 0; r < rows && r < nb * 16; ++r) {
+                for (size_t k = 0; k < 16; ++k) {
+                    o[(r / 16) * 256 + k * 16 + r % 16] = h[r * 16 + k];
                 }
             }
         }
@@ -153,6 +153,31 @@ struct ch_planner {
         S.upq->memcpy(d, o.data(), o.size() * sizeof(float)).wait();
         S.derived[key] = d;
         return d;
+    }
+
+    // w is the orthonormal Walsh-Hadamard matrix (Sylvester order): the chain kernels transform in registers
+    std::map<const void *, bool> hadamard_ok;
+    bool hadamard(const ggml_tensor * w) {
+        auto it = hadamard_ok.find(w->data);
+        if (it != hadamard_ok.end()) {
+            return it->second;
+        }
+        const size_t       N = w->ne[0];
+        std::vector<float> h(N * N);
+        S.upq->memcpy(h.data(), w->data, h.size() * sizeof(float)).wait();
+        bool        ok = true;
+        const float v  = 1.0f / std::sqrt((float) N);
+        for (size_t i = 0; i < N && ok; ++i) {
+            for (size_t k = 0; k < N; ++k) {
+                const float e = (__builtin_popcountll(i & k) & 1) ? -v : v;
+                if (!(std::fabs(h[i * N + k] - e) <= 1e-6f)) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        hadamard_ok[w->data] = ok;
+        return ok;
     }
 
     // MUL(a, w) L2_NORM SCALE [MUL_MAT(rot, .)] ending at `end` (a [n0, n1] tensor); the nodes go to chain
@@ -167,7 +192,7 @@ struct ch_planner {
             d->src[0]->ne[1] == rot_n && ggml_nelements(d->src[0]) == rot_n * rot_n) {
             c.rot = d->src[0];
             chain.push_back(d);
-            if (!cont_f32(d) || !cont_f32(d->src[1])) {
+            if (!cont_f32(d) || !cont_f32(d->src[1]) || !hadamard(c.rot)) {
                 return nope("clip rot shape");
             }
             d = root(d->src[1]);
@@ -288,7 +313,7 @@ struct ch_planner {
         if (node_is(d, GGML_OP_MUL_MAT) && leaf(d->src[0]) && d->src[0]->ne[0] == d->src[0]->ne[1]) {
             rot = d->src[0];
             if (!cont_f32(rot) || rot->ne[0] != (isv ? 64 : 128) || ggml_nelements(rot) != rot->ne[0] * rot->ne[0] || !cont_f32(d) ||
-                !cont_f32(d->src[1]) || d->src[1]->ne[0] != rot->ne[0] || ggml_nelements(d) != C) {
+                !cont_f32(d->src[1]) || d->src[1]->ne[0] != rot->ne[0] || ggml_nelements(d) != C || !hadamard(rot)) {
                 return nope("kv rot");
             }
             chain.push_back(d);
@@ -324,12 +349,12 @@ struct ch_planner {
         outs.push_back(sr);
         outs.push_back(cv.cpy);
         P.taps       = derive(cv.w, 0);
-        P.rot_t      = rot ? derive(rot, 16) : nullptr;
+        P.rot        = rot != nullptr;
         P.kv_stride  = (int32_t) sr->nb[1];
         P.C          = (int32_t) C;
         P.f16        = f16;
         P.conv_scale = cv.scale;
-        P.nwg        = (int32_t) (C / 128);
+        P.n          = (int32_t) (C / 128);
         fill.push_back([&P, cv, sr, ix]() {  // the pointers, once the plan is final (relocate)
             P.cur   = (const float *) cv.cur->data;
             P.past  = (const float *) cv.past->data;
@@ -513,10 +538,10 @@ struct ch_planner {
         }
         fill.clear();
         A.Q.w     = (const float *) qc.w->data;
-        A.Q.rot_t = qc.rot ? derive(qc.rot, 16) : nullptr;
+        A.Q.rot   = qc.rot != nullptr;
         A.Q.gain  = qc.gain;
         A.Q.eps   = qc.eps;
-        A.Q.nwg   = (int32_t) qc.out->ne[1];
+        A.Q.n     = (int32_t) qc.out->ne[1];
         outs.push_back(qc.out);
         // the table
         const ggml_tensor * sb = root(F->src[6]);
@@ -549,19 +574,17 @@ struct ch_planner {
             return nope("r");
         }
         A.R.w      = (const float *) rc.w->data;
-        A.R.bias   = (const float *) pad->src[0]->data;
+        A.R.bias_t = derive(pad->src[0], 2, pad->ne[1]);
         A.R.gain   = rc.gain;
         A.R.eps    = rc.eps;
-        A.R.rows_a = (int32_t) pad->src[0]->ne[1];
         A.R.drows  = (int32_t) pad->ne[1];
-        A.R.nwg    = (A.R.drows + 15) / 16;
+        A.R.n      = (A.R.drows + 15) / 16;
         outs.push_back(sb);
         // K and V
         if (!kv_path(F, 1, chain, outs, A.K) || !kv_path(F, 2, chain, outs, A.V)) {
             return nope("kv");
         }
         P.kind = 1;
-        P.nwg  = A.K.nwg + A.V.nwg + A.Q.nwg + A.R.nwg;
         if (!finish(chain, outs, P)) {
             return false;
         }
@@ -576,37 +599,19 @@ struct ch_planner {
         {  // GGML_SYCL_CHAIN_ABL=mask: timing ablation only (1 no K/V, 2 no Q, 4 no table, 8 no K, 16 no V)
             static const int abl = getenv("GGML_SYCL_CHAIN_ABL") ? atoi(getenv("GGML_SYCL_CHAIN_ABL")) : 0;
             if (abl & (1 | 8)) {
-                A.K.nwg = 0;
+                A.K.n = 0;
             }
             if (abl & (1 | 16)) {
-                A.V.nwg = 0;
+                A.V.n = 0;
             }
             if (abl & 2) {
-                A.Q.nwg = 0;
+                A.Q.n = 0;
             }
             if (abl & 4) {
-                A.R.nwg = 0;
+                A.R.n = 0;
             }
-            if (abl & 32) {
-                A.K.rot_t = A.V.rot_t = nullptr;
-            }
-            if (abl & 64) {
-                A.K.f16 = A.V.f16 = 1;
-                A.K.kv_stride = A.V.kv_stride = 0;
-            }
-            if (abl & 128) {
-                A.Q.rot_t = nullptr;
-            }
-            if (getenv("GGML_SYCL_CHAIN_QN") && A.Q.nwg) {
-                A.Q.nwg = atoi(getenv("GGML_SYCL_CHAIN_QN"));
-            }
-            if (getenv("GGML_SYCL_CHAIN_KN") && A.K.nwg) {
-                A.K.nwg = atoi(getenv("GGML_SYCL_CHAIN_KN"));
-            }
-            P.nwg = std::max(1, A.K.nwg + A.V.nwg + A.Q.nwg + A.R.nwg);
-            A.K.dbg = A.V.dbg = getenv("GGML_SYCL_CHAIN_DBG") ? atoi(getenv("GGML_SYCL_CHAIN_DBG")) : 0;
-            P.nwg = std::max(1, A.K.nwg + A.V.nwg + A.Q.nwg + A.R.nwg);
         }
+        P.nwg = std::max(1, A.K.n + A.V.n + A.Q.n + A.R.n);
         return true;
     }
 };
@@ -630,7 +635,7 @@ void run(dpct::queue_ptr q, const ch_plan & P) {
     static const bool prof = getenv("GGML_SYCL_CHAIN_PROF") && atoi(getenv("GGML_SYCL_CHAIN_PROF"));
     if (P.kind == 1 && prof) {
         static uint64_t * dev = nullptr;
-        static double     acc[64];
+        static double     acc[96];
         static long       n = 0;
         if (!dev) {
             dev = sycl::malloc_device<uint64_t>(64, *g_ch.upq);
@@ -640,8 +645,8 @@ void run(dpct::queue_ptr q, const ch_plan & P) {
         q->parallel_for(sycl::nd_range<1>((size_t) P.nwg * CH_W, CH_W), kp).wait();
         uint64_t h[64];
         q->memcpy(h, dev, sizeof(h)).wait();
-        static const int seq[][2] = { { 0, 1 }, { 1, 2 }, { 2, 3 }, { 3, 4 }, { 4, 5 }, { 5, 6 }, { 6, 7 }, { 7, 8 }, { 0, 8 }, { 48, 49 }, { 0, 49 },
-                                      { 16, 17 }, { 17, 18 }, { 18, 19 }, { 16, 19 }, { 32, 33 }, { 33, 34 }, { 34, 35 }, { 32, 35 }, { 0, 19 }, { 0, 35 } };
+        static const int seq[][2] = { { 0, 1 }, { 1, 2 }, { 2, 3 }, { 0, 3 }, { 48, 49 }, { 0, 49 }, { 16, 17 }, { 17, 18 }, { 18, 19 }, { 16, 19 },
+                                      { 32, 33 }, { 0, 19 }, { 0, 33 } };
         const int        ns = sizeof(seq) / sizeof(seq[0]);
         for (int k = 0; k < ns; ++k) {
             acc[k] += (double) (int64_t) (h[seq[k][1]] - h[seq[k][0]]);
