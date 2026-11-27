@@ -68,6 +68,7 @@
 #include "ggml-sycl/fattn-ink.hpp"
 #include "ggml-sycl/ink-fuse.hpp"
 #include "ggml-sycl/ink-vm.hpp"
+#include "ggml-sycl/ink-chain.hpp"
 #include "ggml-sycl/nvfp4-mmvq.hpp"
 #include "ggml-sycl/backend.hpp"
 #include "ggml-sycl/common.hpp"
@@ -6909,12 +6910,37 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         g_tl.dev = sycl::malloc_device<uint64_t>(sycl_timeline::MAXS, *sycl_ctx->stream());
     }
     ggml_sycl_vm_prepare(*sycl_ctx, cgraph);  // [a770] decode megakernel stretches
+    ggml_sycl_chain_prepare(*sycl_ctx, cgraph, ggml_sycl_vm_active());  // [a770] decode chain kernels
+    struct chain_done {
+        ~chain_done() { ggml_sycl_chain_finish(); }
+    } chain_done_guard;
+    // a fusion that starts at another node must not swallow a node of a chain
+    auto chain_guard = [&](int from, int to) {
+        for (int k = from + 1; k <= to && k < cgraph->n_nodes; ++k) {
+            if (ggml_sycl_chain_role(cgraph, k)) {
+                GGML_ABORT("ggml-sycl: a fusion at node %d crosses chain node %d", from, k);
+            }
+        }
+    };
     for (int i = 0; i < cgraph->n_nodes; i++) {
         ggml_tensor * node = cgraph->nodes[i];
         if (ggml_sycl_is_view_or_noop(node)) {
             continue;
         }
         if ((node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            continue;
+        }
+        if (const int chain_role = ggml_sycl_chain_role(cgraph, i)) {
+            // [a770] a node of a chain kernel: the chain runs at its last node
+            if (chain_role == 2) {
+                if (tl_on) {
+                    g_tl.stamp(*sycl_ctx->stream(), "CHAIN");
+                }
+                if (g_rec_count) {
+                    ggml_sycl_rec_stats("CHAIN", false);
+                }
+                ggml_sycl_chain_run(*sycl_ctx, cgraph, i, ggml_sycl_compute_forward);
+            }
             continue;
         }
         if (ggml_sycl_vm_active() && cgraph->nodes[i]) {
@@ -7015,6 +7041,7 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             }
             if (node == conv_window.conv) {
                 ggml_sycl_ssm_conv_window(*sycl_ctx, conv_window);
+                chain_guard(i, conv_window.last_idx);
                 i           = conv_window.last_idx;
                 conv_window = {};
                 continue;
@@ -7024,12 +7051,14 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
         {  // [a770] Inkling 2 fusions
             const int last = ggml_sycl_ink_fuse(*sycl_ctx, cgraph, i, ggml_sycl_compute_forward);
             if (last >= 0) {
+                chain_guard(i, last);
                 i = last;
                 continue;
             }
         }
         const int nodes_to_skip = ggml_sycl_fuse(*sycl_ctx, cgraph, i);
         if (nodes_to_skip != 0) {
+            chain_guard(i, i + nodes_to_skip);
             i += nodes_to_skip;
             continue;
         }
