@@ -11,7 +11,8 @@
 // overwrites what the chain reads after it was made, reads or overwrites what the chain writes, or reads one of the
 // intermediates that are no longer computed.
 //
-// GGML_SYCL_CHAIN=mask (1 attention prep; default all), GGML_SYCL_CHAIN_DEBUG=1, GGML_SYCL_CHAIN_CHECK=1 (direct mode
+// GGML_SYCL_CHAIN=mask (1 attention prep, 2 mix, 4 attention, 8 projections (off), 16 no state copy), GGML_SYCL_CHAIN_DEBUG=1,
+// GGML_SYCL_CHAIN_CHECK=1 (direct mode
 // only, GGML_SYCL_ENABLE_GRAPH=0: every chain against the regular kernels of its nodes).
 
 #include "ink-chain.hpp"
@@ -1479,6 +1480,9 @@ void check(ggml_backend_sycl_context & ctx, const ggml_cgraph * g, const ch_plan
     for (saved & s : sv) {
         q->memcpy(s.t->data, s.v.data(), s.v.size()).wait();
     }
+    for (ch_region & r : rs) {  // an input may be the place of an output (a conv state read in place)
+        q->memcpy(r.base, r.b.data(), r.nb).wait();
+    }
     if (S.n_checked % 200 == 0) {
         fprintf(stderr, "ink-chain check: %ld chains checked, %ld differ\n", S.n_checked, S.n_bad);
     }
@@ -1538,6 +1542,63 @@ void ggml_sycl_chain_prepare(ggml_backend_sycl_context & ctx, const ggml_cgraph 
             }
         }
     }
+    // The copy of the conv state of a layer (GET_ROWS of the one row of a sequence) is not needed when every reader
+    // is a chain: each convolution reads its channels of the state before it stores them, so the readers get the
+    // state itself. GGML_SYCL_CHAIN bit 16.
+    int n_elided = 0;
+    for (int i = 0; (ch_mask() & 16) && i < g->n_nodes; ++i) {
+        ggml_tensor * n = g->nodes[i];
+        if (n->op != GGML_OP_GET_ROWS || P.idx(n) < 0 || S.role[i] != -1 || n->view_src || (n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+            continue;
+        }
+        const ggml_tensor * st = n->src[0];
+        if (!leaf(root(st)) || st->type != GGML_TYPE_F32 || st->ne[1] != 1 || st->ne[2] != 1 || !ggml_is_contiguous(st) || n->type != GGML_TYPE_F32 ||
+            ggml_nelements(n) != st->ne[0] || !n->src[1] || ggml_nelements(n->src[1]) != 1) {
+            if (ch_debug() >= 3) {
+                fprintf(stderr, "ink-chain:   state copy at %d: src %s [%lld,%lld,%lld] leaf %d, out %lld\n", i, ggml_type_name(st->type),
+                        (long long) st->ne[0], (long long) st->ne[1], (long long) st->ne[2], (int) leaf(root(st)), (long long) ggml_nelements(n));
+            }
+            continue;
+        }
+        int  owner = -1;
+        bool ok    = true;
+        for (int k = 0; k < g->n_nodes && ok; ++k) {
+            const ggml_tensor * u = g->nodes[k];
+            if (is_view_or_noop(u)) {
+                continue;
+            }
+            for (int s2 = 0; s2 < GGML_MAX_SRC && u->src[s2]; ++s2) {
+                if (root(u->src[s2]) == n) {
+                    // a CONCAT of a chain's convolution, run where the state rows are still the old ones
+                    const bool uok = u->op == GGML_OP_CONCAT && S.owner[k] >= 0 && (S.plans[S.owner[k]].kind == 1 || S.plans[S.owner[k]].kind == 2);
+                    if (!uok && ch_debug() >= 3) {
+                        fprintf(stderr, "ink-chain:   state copy at %d: user %d %s %s owner %d\n", i, k, ggml_op_desc(u), u->name, S.owner[k]);
+                    }
+                    ok    = ok && uok;
+                    owner = S.owner[k];
+                }
+            }
+        }
+        if (!ok || owner < 0) {
+            continue;
+        }
+        const ptrdiff_t delta = (const char *) st->data - (const char *) n->data;
+        auto            move  = [&](ggml_tensor * t) {
+            if (t == n || t->view_src == n) {
+                S.undo.push_back({ t, t->data });
+                t->data = (char *) t->data + delta;
+            }
+        };
+        for (int k = 0; k < g->n_nodes; ++k) {
+            move(g->nodes[k]);
+        }
+        for (int k = 0; k < g->n_leafs; ++k) {
+            move(g->leafs[k]);
+        }
+        S.role[i]  = -2;
+        S.owner[i] = owner;
+        n_elided++;
+    }
     for (auto & f : P.fill) {  // the pointers, now that no output moves any more (relocate)
         f();
     }
@@ -1546,8 +1607,8 @@ void ggml_sycl_chain_prepare(ggml_backend_sycl_context & ctx, const ggml_cgraph 
     if (ch_debug()) {
         static int printed = 0;
         if (printed++ < 4) {
-            fprintf(stderr, "ink-chain: %zu chains (attention prep %d, mix %d, attention %d, projections %d) in %d nodes, %d outputs moved\n",
-                    S.plans.size(), n_kind[1], n_kind[2], n_kind[3], n_kind[4], g->n_nodes, S.n_reloc);
+            fprintf(stderr, "ink-chain: %zu chains (attention prep %d, mix %d, attention %d, projections %d) in %d nodes, %d outputs moved, %d state copies dropped\n",
+                    S.plans.size(), n_kind[1], n_kind[2], n_kind[3], n_kind[4], g->n_nodes, S.n_reloc, n_elided);
             for (auto & w : P.why) {
                 fprintf(stderr, "ink-chain:   no match: %-28s %d\n", w.first.c_str(), w.second);
             }
