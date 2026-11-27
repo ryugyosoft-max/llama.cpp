@@ -229,7 +229,9 @@ static void rms_norm_f32(const float* x, float* dst, const int ncols,
         tmp = 0.f;
         for (size_t i = 0; i < nreduce; i += 1)
         {
-            tmp += s_sum[wi_in_sg + i * WARP_SIZE];
+            // [a770] fewer sub-groups than lanes with the smaller work-groups below
+            const size_t k = wi_in_sg + i * WARP_SIZE;
+            tmp += k < (size_t) nwarps ? s_sum[k] : 0.0f;
         }
         tmp = warp_reduce_sum(tmp, item_ct1);
     }
@@ -416,8 +418,10 @@ static void rms_norm_f32_sycl(const float* x, float* dst, const int ncols, const
             });
     }
     else {
-        const int work_group_size = ggml_sycl_info().max_work_group_sizes[device];
-        assert(work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
+        // [a770] 256 work-items a row: a 1024-wide work-group per 2304-value row (prompt batches) ran at a
+        // fifth of the bandwidth
+        const int work_group_size = ncols <= 8192 ? std::min(256, (int) ggml_sycl_info().max_work_group_sizes[device])
+                                                  : ggml_sycl_info().max_work_group_sizes[device];
         const sycl::range<3> block_dims(1, 1, work_group_size);
         /*
         DPCT1049:19: The work-group size passed to the SYCL kernel may exceed
@@ -464,8 +468,10 @@ static void rms_norm_scale_f32_sycl(const float* x, float* dst, const int ncols,
             });
     }
     else {
-        const int work_group_size = ggml_sycl_info().max_work_group_sizes[device];
-        assert(work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
+        // [a770] 256 work-items a row: a 1024-wide work-group per 2304-value row (prompt batches) ran at a
+        // fifth of the bandwidth
+        const int work_group_size = ncols <= 8192 ? std::min(256, (int) ggml_sycl_info().max_work_group_sizes[device])
+                                                  : ggml_sycl_info().max_work_group_sizes[device];
         const sycl::range<3> block_dims(1, 1, work_group_size);
         stream->submit([&](sycl::handler& cgh) {
             sycl::local_accessor<float, 1> s_sum_acc_ct1(sycl::range<1>(work_group_size / WARP_SIZE),
@@ -510,8 +516,10 @@ static void rms_norm_mul_f32_sycl(const float* x, const float* mul, float* dst, 
             });
     }
     else {
-        const int work_group_size = ggml_sycl_info().max_work_group_sizes[device];
-        assert(work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
+        // [a770] 256 work-items a row: a 1024-wide work-group per 2304-value row (prompt batches) ran at a
+        // fifth of the bandwidth
+        const int work_group_size = ncols <= 8192 ? std::min(256, (int) ggml_sycl_info().max_work_group_sizes[device])
+                                                  : ggml_sycl_info().max_work_group_sizes[device];
         const sycl::range<3> block_dims(1, 1, work_group_size);
         stream->submit([&](sycl::handler& cgh) {
             sycl::local_accessor<float, 1> s_sum_acc_ct1(sycl::range<1>(work_group_size / WARP_SIZE), cgh);
@@ -556,8 +564,10 @@ static void rms_norm_mul_add_f32_sycl(const float* x, const float* mul, const fl
             });
     }
     else {
-        const int work_group_size = ggml_sycl_info().max_work_group_sizes[device];
-        assert(work_group_size % (WARP_SIZE * WARP_SIZE) == 0);
+        // [a770] 256 work-items a row: a 1024-wide work-group per 2304-value row (prompt batches) ran at a
+        // fifth of the bandwidth
+        const int work_group_size = ncols <= 8192 ? std::min(256, (int) ggml_sycl_info().max_work_group_sizes[device])
+                                                  : ggml_sycl_info().max_work_group_sizes[device];
         const sycl::range<3> block_dims(1, 1, work_group_size);
         stream->submit([&](sycl::handler& cgh) {
             sycl::local_accessor<float, 1> s_sum_acc_ct1(sycl::range<1>(work_group_size / WARP_SIZE), cgh);
