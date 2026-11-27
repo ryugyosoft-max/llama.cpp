@@ -548,10 +548,11 @@ template <bool PROF, int NQ> struct mix_kernel_t {
 // ---- decode flash attention with the indexed bias, the rotation back and the gate ---------------------------------
 //   s_j   = scale q_h . K_j + mask_j + table[bins_j, h],   out_h = sum_j exp(s_j) V_j / (sum_j exp(s_j) + exp(sink_h))
 //   dst_h = [H64 on each half of] out_h [* sigmoid(gate_h)]
-// One work-group per KV head (3 query heads share its K/V rows), nt <= 32 threads, kc keys each (a multiple of 8).
-// A thread keeps a running softmax of its keys (8 rows of K, then 8 of V per pass; the rows go through a loop so
-// that the code stays hot) and leaves its partial result in SLM; after the barrier 24 threads (query head x 16
-// values) merge the partials.
+// One work-group per (block of 256 keys, KV head): 32 threads of 8 keys each, the 3 query heads of the KV head share
+// the K/V rows. A thread looks at the mask first (a block that is not visible costs nothing more), then the 8 rows
+// of K and of V go through a loop, so that the code stays hot. After the barrier 24 threads (query head x 16
+// values) merge the 32 partial softmaxes. With one block that is the result; with several each block leaves
+// (max, sum, 128 values) per query head in `part` and fa_merge_kernel_t finishes.
 struct fa_par {
     const float *    q      = nullptr;  // [128, H]
     const char *     k      = nullptr;  // rows of H / 3 heads: head g of row j at j nbk1 + g nbk2
@@ -562,7 +563,8 @@ struct fa_par {
     const float *    sinks  = nullptr;  // [H] or null
     const float *    gate   = nullptr;  // [128, H] or null
     float *          dst    = nullptr;  // [128, H]
-    int32_t          n_kv = 0, kc = 0, nt = 0, n_bins = 0, rows = 8;
+    float *          part   = nullptr;  // [n_blk][H][FA_PART] with several blocks
+    int32_t          n_kv = 0, n_blk = 1, n_bins = 0, rows = 8;
     int32_t          nbk1 = 0, nbk2 = 0, nbv1 = 0, nbv2 = 0;
     int32_t          unrot = 0;
     int32_t          wide  = 0;        // 256 bytes may be read at every row of every head
@@ -570,7 +572,10 @@ struct fa_par {
     int32_t          Hkv = 0;
 };
 
+// SLM (bytes): per thread 3 x 128 values, then 4 max and 4 sums; 24 blocks of 16 for the rotation
 constexpr int FA_SLOT = 1600, FA_ML = 1536, FA_T = 32, FA_U = FA_SLOT * FA_T, FA_SLM = FA_U + 24 * 64;
+// a block's partial for a query head (floats): max, sum, 6 unused, 128 values
+constexpr int FA_PART = 136;
 
 // one K/V row of 128 values: f16 (64 dwords) or q8_0 (4 blocks of [d f16][32 x int8] = 34 dwords)
 template <bool Q8> constexpr int FA_ROW = Q8 ? 34 : 64;
@@ -612,57 +617,81 @@ template <bool Q8> ESIMD_INLINE esimd::simd<float, 128> fa_deq(esimd::simd<uint3
     }
 }
 
+// the rotation back of the 16 values y of thread t (block t % 8 of a head), through SLM at `at`: every thread of the
+// work-group calls it
+ESIMD_INLINE esimd::simd<float, 16> fa_unrot(esimd::simd<float, 16> y, int t, bool on, int at) {
+    using namespace esimd;
+    if (on) {
+        slm_block_store<float, 16>(at + 64 * t, ch_fwht16(y));
+    }
+    barrier();
+    // the 4 blocks of this half: H4 over them
+    simd<float, 64>    Y  = slm_block_load<float, 64>(at + 256 * (t >> 2), simd_mask<1>(on), simd<float, 64>(0.0f));
+    const simd<int, 4> bi(0, 1);
+    simd<int, 4>       pa = bi & (t & 3);
+    pa                    = (pa ^ (pa >> 1)) & 1;
+    simd<float, 4> cf     = 0.125f;
+    cf.merge(simd<float, 4>(-0.125f), pa != 0);
+    return (simd<float, 16>(Y.template select<16, 1>(0)) * (float) cf[0] + simd<float, 16>(Y.template select<16, 1>(16)) * (float) cf[1]) +
+           (simd<float, 16>(Y.template select<16, 1>(32)) * (float) cf[2] + simd<float, 16>(Y.template select<16, 1>(48)) * (float) cf[3]);
+}
+
+// nd_range<2>({n_blk, Hkv * FA_T}, {1, FA_T})
 template <bool PROF, bool Q8> struct fa_kernel_t {
     fa_par     F;
     uint64_t * prof = nullptr;
 
-    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
         using namespace esimd;
         constexpr int RW = FA_ROW<Q8>;
         slm_init<FA_SLM>();
-        const int          t  = (int) it.get_local_id(0);
-        const int          g  = (int) it.get_group(0);
-        const bool         p0 = PROF && t == 0 && g == 0;
+        const int          t   = (int) it.get_local_id(1);
+        const int          g   = (int) it.get_group(1);
+        const int          blk = (int) it.get_group(0);
+        const bool         p0  = PROF && t == 0 && g == 0 && blk == 0;
+        const bool         fin = F.part == nullptr;
         const simd<int, 8> lane(0, 1);
         CH_STAMP(p0, 0);
         // threads 0 .. 23 after the barrier: query head t / 8 of this KV head, values 16 (t % 8) ..; what they read
         // from memory then is asked for now
         const int       h2 = t >> 3, b2 = t & 7, hq = 3 * g + h2;
         const bool      w  = t < 24;
-        simd<float, 16> gt = block_load<float, 16>(F.gate + 128 * hq + 16 * b2, simd_mask<1>(w && F.gate != nullptr), simd<float, 16>(0.0f), lp);
-        simd<float, 1>  sv = gather<float, 1>(F.sinks + hq, simd<uint32_t, 1>(0u), simd_mask<1>(w && F.sinks != nullptr), simd<float, 1>(-INFINITY));
+        simd<float, 16> gt = block_load<float, 16>(F.gate + 128 * hq + 16 * b2, simd_mask<1>(w && fin && F.gate != nullptr), simd<float, 16>(0.0f), lp);
+        simd<float, 1>  sv = gather<float, 1>(F.sinks + hq, simd<uint32_t, 1>(0u), simd_mask<1>(w && fin && F.sinks != nullptr), simd<float, 1>(-INFINITY));
         {
-            const int k0  = t * F.kc;
-            const int k1  = F.n_kv < k0 + F.kc ? F.n_kv : k0 + F.kc;
-            const char * kb = F.k + g * F.nbk2;
-            const char * vb = F.v + g * F.nbv2;
-            simd<float, 128> Q[3], O[3];
+            const int          k0 = 256 * blk + 8 * t;
+            const int          nk = F.n_kv - k0 < 8 ? F.n_kv - k0 : 8;
+            const simd_mask<8> in = lane < nk;
+            simd<float, 128>   O[3];
 #pragma unroll
             for (int h = 0; h < 3; ++h) {
-                simd<float, 128> qv;
-                qv.template select<64, 1>(0)  = block_load<float, 64>(F.q + 128 * (3 * g + h), lp);
-                qv.template select<64, 1>(64) = block_load<float, 64>(F.q + 128 * (3 * g + h) + 64, lp);
-                Q[h] = qv * F.scale;
                 O[h] = 0.0f;
             }
-            simd<float, 4>         M = -INFINITY, L = 0.0f;
-            simd<uint32_t, 8 * RW> raw = 0u, rav = 0u;
-            for (int kt = k0; kt < k1; kt += 8) {
-                const int           nk = k1 - kt < 8 ? k1 - kt : 8;
-                const simd_mask<8>  in = lane < nk;
-                simd<float, 8>      mk = 0.0f;
-                simd<uint32_t, 4>   mw = block_load<uint32_t, 4>(F.mask + (kt >> 1), simd_mask<1>(F.mask != nullptr), simd<uint32_t, 4>(0u), lp);
-                simd<sycl::half, 8> mh = mw.template bit_cast_view<sycl::half>();
-                mk                     = mh;
-                mk.merge(simd<float, 8>(-INFINITY), !in);
-                simd<int32_t, 8> bins = block_load<int32_t, 8>(F.idx + kt, lp);
+            simd<float, 4>      M  = -INFINITY, L = 0.0f;
+            simd<uint32_t, 4>   mw = block_load<uint32_t, 4>(F.mask + (k0 >> 1), simd_mask<1>(nk > 0 && F.mask != nullptr), simd<uint32_t, 4>(0u), lp);
+            simd<sycl::half, 8> mh = mw.template bit_cast_view<sycl::half>();
+            simd<float, 8>      mk = mh;
+            mk.merge(simd<float, 8>(-INFINITY), !in);
+            if ((mk > -INFINITY).any()) {
+                const char *     kb = F.k + g * F.nbk2;
+                const char *     vb = F.v + g * F.nbv2;
+                simd<float, 128> Q[3];
+#pragma unroll
+                for (int h = 0; h < 3; ++h) {
+                    simd<float, 128> qv;
+                    qv.template select<64, 1>(0)  = block_load<float, 64>(F.q + 128 * (3 * g + h), lp);
+                    qv.template select<64, 1>(64) = block_load<float, 64>(F.q + 128 * (3 * g + h) + 64, lp);
+                    Q[h] = qv * F.scale;
+                }
+                simd<uint32_t, 8 * RW> raw = 0u, rav = 0u;
+                simd<int32_t, 8>       bins = block_load<int32_t, 8>(F.idx + k0, lp);
                 bins.merge(simd<int32_t, 8>(0), !in);
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     const int jj = j < nk ? j : nk - 1;
-                    raw.template select<RW, 1>(j * RW) = fa_raw<Q8>(kb + (kt + jj) * F.nbk1, F.wide != 0);
+                    raw.template select<RW, 1>(j * RW) = fa_raw<Q8>(kb + (k0 + jj) * F.nbk1, F.wide != 0);
                     if constexpr (Q8) {  // the V rows now too (f16 rows: no room for both)
-                        rav.template select<RW, 1>(j * RW) = fa_raw<Q8>(vb + (kt + jj) * F.nbv1, F.wide != 0);
+                        rav.template select<RW, 1>(j * RW) = fa_raw<Q8>(vb + (k0 + jj) * F.nbv1, F.wide != 0);
                     }
                 }
                 simd<float, 8> bias[3], sc[3];
@@ -671,7 +700,7 @@ template <bool PROF, bool Q8> struct fa_kernel_t {
                     bias[h] = gather<float, 8>(F.table + (3 * g + h) * F.n_bins, simd<uint32_t, 8>(bins) * 4u);
                     sc[h]   = 0.0f;
                 }
-                // the 8 rows one after the other: row j of the pass ends in lane j
+                // the 8 rows one after the other: row j ends in lane j
                 for (int j = 0; j < F.rows; ++j) {
                     simd<float, 128> kf = fa_deq<Q8>(raw.template select<RW, 1>(0));
 #pragma unroll
@@ -695,17 +724,13 @@ template <bool PROF, bool Q8> struct fa_kernel_t {
                 for (int h = 0; h < 3; ++h) {
                     simd<float, 8> s = sc[h] + mk + bias[h];
                     s.merge(simd<float, 8>(-INFINITY), mk == -INFINITY);
-                    const float mt = hmax<float>(s);
-                    const float mo = M[h];
-                    const float mn = mo > mt ? mo : mt;
-                    const float co = mo == -INFINITY ? 0.0f : esimd::exp(simd<float, 1>(mo - mn))[0];
-                    simd<float, 8> e = esimd::exp(simd<float, 8>(s - mn));
+                    const float    mt = hmax<float>(s);  // finite: a key of the batch is visible
+                    simd<float, 8> e  = esimd::exp(simd<float, 8>(s - mt));
                     e.merge(simd<float, 8>(0.0f), s == -INFINITY);
                     simd<float, 4> e4 = e.template select<4, 1>(0) + e.template select<4, 1>(4);
-                    L[h]  = (float) L[h] * co + (((float) e4[0] + (float) e4[1]) + ((float) e4[2] + (float) e4[3]));
-                    M[h]  = mn;
+                    L[h]  = ((float) e4[0] + (float) e4[1]) + ((float) e4[2] + (float) e4[3]);
+                    M[h]  = mt;
                     pw[h] = e;
-                    O[h]  = O[h] * co;
                 }
                 CH_STAMP(p0 && (float) L[2] == (float) L[2], 9);
                 simd<uint32_t, 8 * RW> & rv = Q8 ? rav : raw;
@@ -713,7 +738,7 @@ template <bool PROF, bool Q8> struct fa_kernel_t {
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         const int jj = j < nk ? j : nk - 1;
-                        raw.template select<RW, 1>(j * RW) = fa_raw<Q8>(vb + (kt + jj) * F.nbv1, false);
+                        raw.template select<RW, 1>(j * RW) = fa_raw<Q8>(vb + (k0 + jj) * F.nbv1, false);
                     }
                 }
                 for (int j = 0; j < F.rows; ++j) {
@@ -745,54 +770,50 @@ template <bool PROF, bool Q8> struct fa_kernel_t {
         CH_STAMP(p0, 2);
         const int       h = h2, b = b2;
         simd<float, 16> y = 0.0f;
+        float           Mx = -INFINITY, S = 0.0f;
         if (w) {
             const simd<uint32_t, 32> so(0u, (uint32_t) FA_SLOT);
-            const simd_mask<32>      un = simd<int, 32>(0, 1) >= F.nt;
             simd<float, 32> Mv = slm_gather<float, 32>(so + (uint32_t) (FA_ML + 4 * h));
             simd<float, 32> Lv = slm_gather<float, 32>(so + (uint32_t) (FA_ML + 16 + 4 * h));
-            Mv.merge(simd<float, 32>(-INFINITY), un);
-            Lv.merge(simd<float, 32>(0.0f), un);
-            const float sk = sv[0];
-            const float mm = hmax<float>(Mv);
-            const float Mx = mm > sk ? mm : sk;
+            const float     sk = sv[0];
+            const float     mm = hmax<float>(Mv);
+            Mx                 = mm > sk ? mm : sk;
             simd<float, 32> wv = esimd::exp(simd<float, 32>(Mv - Mx));
             wv.merge(simd<float, 32>(0.0f), Mv == -INFINITY);
-            simd<float, 32> lw = Lv * wv;
+            simd<float, 32> lw  = Lv * wv;
             simd<float, 16> l16 = lw.template select<16, 1>(0) + lw.template select<16, 1>(16);
             const float     es  = sk == -INFINITY ? 0.0f : esimd::exp(simd<float, 1>(sk - Mx))[0];
-            const float     S   = ch_sum16(l16) + es;
-            const float     inv = S == 0.0f ? 0.0f : 1.0f / S;
-            CH_STAMP(p0 && inv == inv, 6);
+            S                   = ch_sum16(l16) + es;
+            CH_STAMP(p0 && S == S, 6);
             simd<float, 16> a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
             const int       po = 512 * h + 64 * b;
 #pragma unroll
             for (int c = 0; c < FA_T; c += 4) {
-                a0 = a0 + slm_block_load<float, 16>(FA_SLOT * c + po, simd_mask<1>(c < F.nt), simd<float, 16>(0.0f)) * (float) wv[c];
-                a1 = a1 + slm_block_load<float, 16>(FA_SLOT * (c + 1) + po, simd_mask<1>(c + 1 < F.nt), simd<float, 16>(0.0f)) * (float) wv[c + 1];
-                a2 = a2 + slm_block_load<float, 16>(FA_SLOT * (c + 2) + po, simd_mask<1>(c + 2 < F.nt), simd<float, 16>(0.0f)) * (float) wv[c + 2];
-                a3 = a3 + slm_block_load<float, 16>(FA_SLOT * (c + 3) + po, simd_mask<1>(c + 3 < F.nt), simd<float, 16>(0.0f)) * (float) wv[c + 3];
+                a0 = a0 + slm_block_load<float, 16>(FA_SLOT * c + po) * (float) wv[c];
+                a1 = a1 + slm_block_load<float, 16>(FA_SLOT * (c + 1) + po) * (float) wv[c + 1];
+                a2 = a2 + slm_block_load<float, 16>(FA_SLOT * (c + 2) + po) * (float) wv[c + 2];
+                a3 = a3 + slm_block_load<float, 16>(FA_SLOT * (c + 3) + po) * (float) wv[c + 3];
             }
-            y = ((a0 + a1) + (a2 + a3)) * inv;
+            y = (a0 + a1) + (a2 + a3);
             CH_STAMP(p0 && (float) y[0] == (float) y[0], 7);
-            if (F.unrot) {
-                slm_block_store<float, 16>(FA_U + 64 * t, ch_fwht16(y));
-            }
         }
+        if (!fin) {
+            // this block's partial: the values, and by the first thread of the head max and sum
+            if (w) {
+                float * pp = F.part + (blk * (3 * F.Hkv) + hq) * FA_PART;
+                block_store<float, 16>(pp + 8 + 16 * b, y, sp);
+                simd<float, 2> ms = 0.0f;
+                ms[0]             = Mx;
+                ms[1]             = S;
+                block_store<float, 2>(pp, ms, simd_mask<1>(b == 0), sp);
+            }
+            return;
+        }
+        y = y * (S == 0.0f ? 0.0f : 1.0f / S);
         if (F.unrot) {
             CH_STAMP(p0, 3);
-            barrier();
+            y = fa_unrot(y, t < 24 ? t : 0, w, FA_U);
             CH_STAMP(p0, 4);
-            if (w) {
-                // the 4 blocks of this half: H4 over them
-                simd<float, 64>    Y  = slm_block_load<float, 64>(FA_U + 256 * (t >> 2));
-                const simd<int, 4> bi(0, 1);
-                simd<int, 4>       pa = bi & (t & 3);
-                pa                    = (pa ^ (pa >> 1)) & 1;
-                simd<float, 4> cf     = 0.125f;
-                cf.merge(simd<float, 4>(-0.125f), pa != 0);
-                y = (simd<float, 16>(Y.template select<16, 1>(0)) * (float) cf[0] + simd<float, 16>(Y.template select<16, 1>(16)) * (float) cf[1]) +
-                    (simd<float, 16>(Y.template select<16, 1>(32)) * (float) cf[2] + simd<float, 16>(Y.template select<16, 1>(48)) * (float) cf[3]);
-            }
         }
         if (w) {
             if (F.gate != nullptr) {
@@ -801,6 +822,60 @@ template <bool PROF, bool Q8> struct fa_kernel_t {
             block_store<float, 16>(F.dst + 128 * hq + 16 * b, y, sp);
         }
         CH_STAMP(p0, 5);
+    }
+    auto get(syclexp::properties_tag) const { return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
+};
+
+// The partials of the blocks into the result: one work-group of 8 threads per query head, 16 values per thread;
+// 16 blocks per pass.
+struct fa_merge_kernel {
+    fa_par F;
+
+    void operator()(sycl::nd_item<1> it) const SYCL_ESIMD_KERNEL {
+        using namespace esimd;
+        slm_init<512>();
+        const int                t   = (int) it.get_local_id(0);
+        const int                hq  = (int) it.get_group(0);
+        const int                H   = 3 * F.Hkv;
+        const simd<int, 16>      lane(0, 1);
+        const uint32_t           bst = (uint32_t) (H * FA_PART * 4);  // bytes from a block's partial to the next
+        const float *            p0  = F.part + hq * FA_PART;
+        simd<float, 16> gt = block_load<float, 16>(F.gate + 128 * hq + 16 * t, simd_mask<1>(F.gate != nullptr), simd<float, 16>(0.0f), lp);
+        const float     sk = gather<float, 1>(F.sinks + hq, simd<uint32_t, 1>(0u), simd_mask<1>(F.sinks != nullptr), simd<float, 1>(-INFINITY))[0];
+        float           Mx = sk;
+        for (int b0 = 0; b0 < F.n_blk; b0 += 16) {
+            simd<float, 16> Mv = gather<float, 16>(p0 + b0 * (H * FA_PART), simd<uint32_t, 16>(0u, bst), lane < F.n_blk - b0, simd<float, 16>(-INFINITY));
+            const float     mm = hmax<float>(Mv);
+            Mx                 = mm > Mx ? mm : Mx;
+        }
+        float           S = sk == -INFINITY ? 0.0f : esimd::exp(simd<float, 1>(sk - Mx))[0];
+        simd<float, 16> a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        for (int b0 = 0; b0 < F.n_blk; b0 += 16) {
+            const float *       pb = p0 + b0 * (H * FA_PART);
+            const simd_mask<16> in = lane < F.n_blk - b0;
+            simd<float, 16> Mv = gather<float, 16>(pb, simd<uint32_t, 16>(0u, bst), in, simd<float, 16>(-INFINITY));
+            simd<float, 16> Lv = gather<float, 16>(pb + 1, simd<uint32_t, 16>(0u, bst), in, simd<float, 16>(0.0f));
+            simd<float, 16> wv = esimd::exp(simd<float, 16>(Mv - Mx));
+            wv.merge(simd<float, 16>(0.0f), Mv == -INFINITY);
+            S += ch_sum16(Lv * wv);
+#pragma unroll
+            for (int c = 0; c < 16; c += 4) {
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    simd<float, 16> o = block_load<float, 16>(pb + (c + u) * (H * FA_PART) + 8 + 16 * t, simd_mask<1>(c + u < F.n_blk - b0),
+                                                              simd<float, 16>(0.0f), lp);
+                    (u == 0 ? a0 : u == 1 ? a1 : u == 2 ? a2 : a3) += o * (float) wv[c + u];
+                }
+            }
+        }
+        simd<float, 16> y = ((a0 + a1) + (a2 + a3)) * (S == 0.0f ? 0.0f : 1.0f / S);
+        if (F.unrot) {
+            y = fa_unrot(y, t, true, 0);
+        }
+        if (F.gate != nullptr) {
+            y = y / (1.0f + esimd::exp(simd<float, 16>(-gt)));
+        }
+        block_store<float, 16>(F.dst + 128 * hq + 16 * t, y, sp);
     }
     auto get(syclexp::properties_tag) const { return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
 };

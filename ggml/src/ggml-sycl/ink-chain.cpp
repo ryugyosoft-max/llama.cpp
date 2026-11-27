@@ -461,11 +461,8 @@ struct ch_planner {
     // The graph allocator gave node n a buffer that a chain still reads when it runs at its last node (the buffer was
     // free in graph order). n gets a buffer of its own for this compute: its data pointer and those of its views
     // change until ggml_sycl_chain_finish.
-    bool relocate(const ggml_tensor * n) {
-        if (n->view_src || (n->flags & GGML_TENSOR_FLAG_OUTPUT) || !n->data) {
-            return false;
-        }
-        const size_t nb = ggml_nbytes(n) + 256;
+    // a buffer of the plan's own, the same one at the same place of every plan of this graph shape
+    char * scratch(size_t nb) {
         if (S.n_scratch == S.scratch.size()) {
             S.scratch.push_back({ nullptr, 0 });
         }
@@ -474,7 +471,13 @@ struct ch_planner {
             sc.first  = (char *) sycl::malloc_device(nb, *S.upq);  // the old one may be in a recorded graph: it stays
             sc.second = nb;
         }
-        const ptrdiff_t delta = sc.first - (char *) n->data;
+        return sc.first;
+    }
+    bool relocate(const ggml_tensor * n) {
+        if (n->view_src || (n->flags & GGML_TENSOR_FLAG_OUTPUT) || !n->data) {
+            return false;
+        }
+        const ptrdiff_t delta = scratch(ggml_nbytes(n) + 256) - (char *) n->data;
         auto            move  = [&](ggml_tensor * t) {
             if (t == n || t->view_src == n) {
                 S.undo.push_back({ t, t->data });
@@ -1013,7 +1016,7 @@ struct ch_planner {
         }
         const int64_t H = Q->ne[2], Hkv = K->ne[2], n_kv = K->ne[1];
         const bool    q8 = K->type == GGML_TYPE_Q8_0;
-        static const int64_t max_kv = getenv("GGML_SYCL_CHAIN_FA_KV") ? atoll(getenv("GGML_SYCL_CHAIN_FA_KV")) : 1024;
+        static const int64_t max_kv = getenv("GGML_SYCL_CHAIN_FA_KV") ? atoll(getenv("GGML_SYCL_CHAIN_FA_KV")) : 65536;
         if (Q->ne[1] * Q->ne[3] != 1 || Q->ne[0] != 128 || K->ne[0] != 128 || V->ne[0] != 128 || K->type != V->type ||
             (!q8 && K->type != GGML_TYPE_F16) || H != 3 * Hkv || Hkv < 1 || Hkv > 64 || V->ne[2] != Hkv || V->ne[1] != n_kv || K->ne[3] != 1 ||
             V->ne[3] != 1 || n_kv < 1 || n_kv > max_kv || K->nb[1] % 4 || V->nb[1] % 4 || K->nb[2] % 4 || V->nb[2] % 4 ||
@@ -1060,8 +1063,7 @@ struct ch_planner {
         outs.push_back(y);
         fa_par & A = P.fap;
         A.n_kv     = (int32_t) n_kv;
-        A.kc       = (int32_t) std::max<int64_t>(8, ((n_kv + FA_T - 1) / FA_T + 7) / 8 * 8);
-        A.nt       = (int32_t) std::max<int64_t>(24, (n_kv + A.kc - 1) / A.kc);
+        A.n_blk    = (int32_t) ((n_kv + 255) / 256);
         A.n_bins   = (int32_t) table->ne[0];
         A.nbk1     = (int32_t) K->nb[1];
         A.nbk2     = (int32_t) K->nb[2];
@@ -1080,9 +1082,10 @@ struct ch_planner {
         P.fa_q8 = q8;
         P.kind  = 3;
         P.nwg   = (int) Hkv;
-        if (A.nt > FA_T || !finish(chain, outs, P)) {
+        if (!finish(chain, outs, P)) {
             return nope("fa plan");
         }
+        A.part = A.n_blk > 1 ? (float *) scratch((size_t) A.n_blk * H * FA_PART * sizeof(float) + 256) : nullptr;
         fill.push_back([&A, Q, K, V, mask, sinks, table, ix, gate, y]() {
             A.q     = (const float *) Q->data;
             A.k     = (const char *) K->data;
@@ -1255,11 +1258,10 @@ void run(dpct::queue_ptr q, const ch_plan & P) {
         return;
     }
     if (P.kind == 3) {
-        const sycl::nd_range<1> r((size_t) P.fap.Hkv * P.fap.nt, (size_t) P.fap.nt);
+        const sycl::nd_range<2> r(sycl::range<2>((size_t) P.fap.n_blk, (size_t) P.fap.Hkv * FA_T), sycl::range<2>(1, FA_T));
         if (prof) {
             static uint64_t * dev = nullptr;
-            static double     acc[8];
-            static long       n = 0;
+            static long       n   = 0;
             if (!dev) {
                 dev = sycl::malloc_device<uint64_t>(64, *g_ch.upq);
             }
@@ -1271,24 +1273,26 @@ void run(dpct::queue_ptr q, const ch_plan & P) {
             }
             uint64_t h[16];
             q->memcpy(h, dev, sizeof(h)).wait();
-            static const int sq[][2] = { { 0, 8 }, { 8, 9 }, { 9, 10 }, { 10, 1 }, { 1, 2 }, { 2, 6 }, { 6, 7 }, { 7, 3 }, { 3, 4 }, { 4, 5 }, { 0, 5 } };
-            static double    ac2[11];
-            for (int k = 0; k < 11; ++k) {
+            static const int sq[][2] = { { 0, 8 }, { 8, 9 }, { 9, 10 }, { 10, 1 }, { 1, 2 }, { 2, 6 }, { 6, 7 }, { 0, 7 } };
+            static double    ac2[8];
+            for (int k = 0; k < 8; ++k) {
                 ac2[k] += (double) (int64_t) (h[sq[k][1]] - h[sq[k][0]]);
             }
             if (++n % 400 == 0) {
                 fprintf(stderr, "ink-chain prof attention (us, %ld kernels):", n);
-                for (int k = 0; k < 11; ++k) {
+                for (int k = 0; k < 8; ++k) {
                     fprintf(stderr, " %d-%d %.2f", sq[k][0], sq[k][1], ac2[k] / 400 / 2260.0);
                     ac2[k] = 0;
                 }
-                (void) acc;
                 fprintf(stderr, "\n");
             }
         } else if (P.fa_q8) {
             q->parallel_for(r, fa_kernel_t<false, true>{ P.fap, nullptr });
         } else {
             q->parallel_for(r, fa_kernel_t<false, false>{ P.fap, nullptr });
+        }
+        if (P.fap.n_blk > 1) {
+            q->parallel_for(sycl::nd_range<1>((size_t) 3 * P.fap.Hkv * 8, 8), fa_merge_kernel{ P.fap });
         }
     } else if (P.kind == 1) {
         q->parallel_for(sycl::nd_range<1>((size_t) P.nwg * CH_W, CH_W), P.attn);
