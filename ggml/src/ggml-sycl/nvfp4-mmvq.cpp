@@ -11,6 +11,12 @@
 #include "nvfp4-mmvq.hpp"
 #include "common.hpp"
 
+#include <cmath>
+#include <vector>
+
+#include <sycl/ext/intel/esimd.hpp>
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>
+
 namespace {
 
 constexpr int NV_SG = 16;
@@ -42,6 +48,7 @@ struct nv_params {
     int64_t         d_e, d_t; // dst stride per slot and per token
     int64_t         ids_e, ids_t;
     int             n_slots;  // ids per token
+    int             dbg = 0;  // GGML_SYCL_NVFP4_DBG: timing ablations (1 no arithmetic, 2 no weight loads, 4 no x loads)
 };
 
 template <int KC>
@@ -74,16 +81,21 @@ static void nv_kernel(const nv_params p, const sycl::nd_item<2> & it) {
     for (int sb = lane + (KC ? it_sb * NV_SG : 0); sb < nsb; sb += (KC ? nsb : NV_SG)) {
         const int64_t blk = sb >> 2;
         const int     sub = sb & 3;
-        const sycl::float4 x0 = *(const sycl::float4 *) (x + sb * 16 + 0);
-        const sycl::float4 x1 = *(const sycl::float4 *) (x + sb * 16 + 4);
-        const sycl::float4 x2 = *(const sycl::float4 *) (x + sb * 16 + 8);
-        const sycl::float4 x3 = *(const sycl::float4 *) (x + sb * 16 + 12);
+        const int          xo = (p.dbg & 4) ? 0 : sb * 16;
+        const sycl::float4 x0 = *(const sycl::float4 *) (x + xo + 0);
+        const sycl::float4 x1 = *(const sycl::float4 *) (x + xo + 4);
+        const sycl::float4 x2 = *(const sycl::float4 *) (x + xo + 8);
+        const sycl::float4 x3 = *(const sycl::float4 *) (x + xo + 12);
 #pragma unroll
         for (int r = 0; r < NV_R; ++r) {
-            const char *   bp = wb + r * p.w_r + blk * 36;
+            const char *   bp = (p.dbg & 2) ? wb : wb + r * p.w_r + blk * 36;
             const float    d  = nv_scale((uint8_t) bp[sub]);
             const uint32_t q0 = *(const uint32_t *) (bp + 4 + sub * 8);      // bytes 0..3
             const uint32_t q1 = *(const uint32_t *) (bp + 4 + sub * 8 + 4);  // bytes 4..7
+            if (p.dbg & 1) {
+                acc[r] += d + (float) (q0 ^ q1) + x0[0] + x1[1] + x2[2] + x3[3];
+                continue;
+            }
             // element j < 8: low nibble of byte j; element 8 + j: high nibble of byte j
             const uint32_t l0 = q0 & 0x0F0F0F0Fu, h0 = (q0 >> 4) & 0x0F0F0F0Fu;
             const uint32_t l1 = q1 & 0x0F0F0F0Fu, h1 = (q1 >> 4) & 0x0F0F0F0Fu;
@@ -112,6 +124,157 @@ static void nv_kernel(const nv_params p, const sycl::nd_item<2> & it) {
         }
     }
 }
+
+// ---- ESIMD variant ---------------------------------------------------------------------------------------------
+// The kernel above is one scalar program per lane: every load of it becomes a gather of 16 addresses (80 per
+// thread), and with everything cached and no arithmetic it still takes 27 of its 65 us. Here the same arithmetic
+// (lane = sub-block of 16 weights, 16 lanes = 4 blocks = 36 dwords of a row) runs on block loads:
+// - a work-group of 8 threads, R rows of one expert per thread (R x NBLK = 72 blocks: 4 rows of 1152 weights or 2 of
+//   2304), all R rows loaded at once (648 dwords) and consumed 36 dwords per row per pass of a loop;
+// - x is needed as pairs across the 16 sub-blocks of a pass, [pair][sub-block][2]: each pass of 256 floats is
+//   transposed once per work-group (3 unzips of the 128 pairs: low index bit to the top) and shared through SLM.
+namespace esimd   = sycl::ext::intel::esimd;
+namespace syclexp = sycl::ext::oneapi::experimental;
+
+constexpr esimd::properties nv_lp{ esimd::cache_hint_L1<esimd::cache_hint::uncached>, esimd::cache_hint_L2<esimd::cache_hint::cached>,
+                                   esimd::alignment<4> };
+constexpr esimd::properties nv_sp{ esimd::cache_hint_L1<esimd::cache_hint::uncached>,
+                                   esimd::cache_hint_L2<esimd::cache_hint::write_back>, esimd::alignment<4> };
+
+template <int NBLK, int R> struct nv_esimd_kernel {
+    nv_params p;
+    int       nch;  // passes (as a run-time value: the loop must stay a loop)
+
+    void operator()(sycl::nd_item<2> it) const SYCL_ESIMD_KERNEL {
+        using namespace esimd;
+        constexpr int NCH = (NBLK + 3) / 4;  // passes of 4 blocks
+        constexpr int RD  = NBLK * 9;        // dwords of a row
+        slm_init<NCH * 1024>();
+        const int tid  = (int) it.get_local_id(1);
+        const int wg   = (int) it.get_group(1);
+        const int slot = (int) it.get_group(0);
+        const int tk   = slot / p.n_slots;
+        const int e    = slot - tk * p.n_slots;
+        const int row0 = (wg * 8 + tid) * R;
+        const simd<int32_t, 1> exv = gather<int32_t, 1>((const int32_t *) (p.ids + tk * p.ids_t + e * p.ids_e), simd<uint32_t, 1>(0u));
+        const float *          x   = (const float *) (p.x + tk * p.x_t + e * p.x_e);
+        // the passes tid and tid + 8 of x, transposed, into SLM
+#pragma unroll
+        for (int u = 0; u < (NCH + 7) / 8; ++u) {
+            const int c = tid + 8 * u;
+            if (c < NCH) {
+                simd<float, 256> v = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    v.template select<64, 1>(64 * i) = block_load<float, 64>(x + 256 * c + 64 * i, simd_mask<1>(4 * c + i < NBLK), simd<float, 64>(0.0f), nv_lp);
+                }
+                auto uv = v.template bit_cast_view<uint64_t>();
+#pragma unroll
+                for (int st = 0; st < 3; ++st) {
+                    simd<uint64_t, 64> ev = uv.template select<64, 2>(0);
+                    simd<uint64_t, 64> od = uv.template select<64, 2>(1);
+                    uv.template select<64, 1>(0)  = ev;
+                    uv.template select<64, 1>(64) = od;
+                }
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    slm_block_store<float, 64>(1024 * c + 256 * i, simd<float, 64>(v.template select<64, 1>(64 * i)));
+                }
+            }
+        }
+        barrier();
+        const int ex = exv[0];
+        if (row0 >= p.N) {
+            return;
+        }
+        float * y = (float *) (p.dst + tk * p.d_t + e * p.d_e) + row0;
+        if (ex < 0) {
+            block_store<float, R>(y, simd<float, R>(0.0f), nv_sp);
+            return;
+        }
+        const char * wb = p.w + (int64_t) ex * p.w_e + (int64_t) row0 * p.w_r;
+        simd<uint32_t, RD + 30> row[R];
+        simd<float, 16>         acc[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint32_t * rp = (const uint32_t *) (wb + r * p.w_r);
+            row[r]              = 0u;
+            acc[r]              = 0.0f;
+#pragma unroll
+            for (int i = 0; i < RD / 64; ++i) {
+                row[r].template select<64, 1>(64 * i) = block_load<uint32_t, 64>(rp + 64 * i, nv_lp);
+            }
+            if constexpr (RD % 64 == 34) {  // 162 = 2 x 64 + 32 + 2
+                row[r].template select<32, 1>(RD - 34) = block_load<uint32_t, 32>(rp + RD - 34, nv_lp);
+                row[r].template select<2, 1>(RD - 2)   = block_load<uint32_t, 2>(rp + RD - 2, nv_lp);
+            } else {                        // 324 = 5 x 64 + 4
+                row[r].template select<4, 1>(RD - 4) = block_load<uint32_t, 4>(rp + RD - 4, nv_lp);
+            }
+        }
+        for (int c = 0; c < nch; ++c) {
+            simd<float, 64> X[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                X[i] = slm_block_load<float, 64>(1024 * c + 256 * i);
+            }
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                // the 16 sub-blocks of the pass: block b has its 4 scales in dword 9 b and its nibbles in the 8 after
+                simd<uint32_t, 16> q0, q1;
+                simd<uint32_t, 4>  sd;
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
+                    q0.template select<4, 1>(4 * b) = row[r].template select<4, 2>(9 * b + 1);
+                    q1.template select<4, 1>(4 * b) = row[r].template select<4, 2>(9 * b + 2);
+                    sd[b]                           = (uint32_t) row[r][9 * b];
+                }
+                simd<uint8_t, 16>  s8 = sd.template bit_cast_view<uint8_t>();
+                simd<uint16_t, 16> sh = convert<uint16_t>(s8) << 7;
+                simd<float, 16>    d  = convert<float>(simd<sycl::half, 16>(sh.template bit_cast_view<sycl::half>()));
+                d.merge(simd<float, 16>(0.0f), s8 == (uint8_t) 0x7F);
+                // element j < 8 of a sub-block: low nibble of its byte j; element 8 + j: high nibble
+                simd<uint32_t, 16> nb[4];
+                nb[0] = q0 & 0x0F0F0F0Fu;
+                nb[1] = q1 & 0x0F0F0F0Fu;
+                nb[2] = (q0 >> 4) & 0x0F0F0F0Fu;
+                nb[3] = (q1 >> 4) & 0x0F0F0F0Fu;
+                // pair j (elements 2 j, 2 j + 1): bytes (0, 1) and (2, 3) of nb[j / 2], as two fp16 at bits 0 and 16
+                simd<float, 32> pr[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const simd<uint32_t, 16> v = nb[j >> 1];
+                    simd<uint32_t, 16>       t = (j & 1) ? simd<uint32_t, 16>(((v >> 16) & 0xFFu) | ((v >> 8) & 0xFF0000u)) :
+                                                           simd<uint32_t, 16>((v & 0xFFu) | ((v & 0xFF00u) << 8));
+                    simd<uint32_t, 16>       hb = ((t & 0x00070007u) << 9) | ((t & 0x00080008u) << 12);
+                    simd<float, 32>          f  = convert<float>(simd<sycl::half, 32>(hb.template bit_cast_view<sycl::half>()));
+                    pr[j] = f * simd<float, 32>(X[j >> 1].template select<32, 1>(32 * (j & 1)));
+                }
+                // level by level (the EU issues in order)
+                pr[0] = pr[0] + pr[1];
+                pr[2] = pr[2] + pr[3];
+                pr[4] = pr[4] + pr[5];
+                pr[6] = pr[6] + pr[7];
+                pr[0] = pr[0] + pr[2];
+                pr[4] = pr[4] + pr[6];
+                pr[0] = pr[0] + pr[4];
+                simd<float, 16> s = pr[0].template select<16, 2>(0) + pr[0].template select<16, 2>(1);
+                acc[r]            = acc[r] + s * d;
+                simd<uint32_t, RD - 36> rs = row[r].template select<RD - 36, 1>(36);
+                row[r].template select<RD - 36, 1>(0) = rs;
+            }
+        }
+        constexpr float F = 4194304.0f;  // 2^22
+        simd<float, R>  out;
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            simd<float, 8> a8 = acc[r].template select<8, 1>(0) + acc[r].template select<8, 1>(8);
+            simd<float, 4> a4 = a8.template select<4, 1>(0) + a8.template select<4, 1>(4);
+            out[r]            = (((float) a4[0] + (float) a4[1]) + ((float) a4[2] + (float) a4[3])) * F;
+        }
+        block_store<float, R>(y, out, nv_sp);
+    }
+    auto get(syclexp::properties_tag) const { return syclexp::properties{ sycl::ext::intel::experimental::grf_size<256> }; }
+};
 
 }  // namespace
 
@@ -146,8 +309,65 @@ bool ggml_sycl_nvfp4_mmvq_id(ggml_backend_sycl_context & ctx, ggml_tensor * dst)
     p.ids_e   = ids->nb[0];
     p.ids_t   = ids->nb[1];
     p.n_slots = (int) ids->ne[0];
+    {
+        static const int dbg = getenv("GGML_SYCL_NVFP4_DBG") ? atoi(getenv("GGML_SYCL_NVFP4_DBG")) : 0;
+        p.dbg = dbg;
+    }
 
     const int64_t n_slots = ids->ne[0] * ids->ne[1];
+    {   // [a770] the ESIMD kernel: rows of 1152 or 2304 weights; GGML_SYCL_NVFP4_ESIMD=0 turns it off, =2 compares it
+        // with the kernel below (direct mode only)
+        static const int mode = getenv("GGML_SYCL_NVFP4_ESIMD") ? atoi(getenv("GGML_SYCL_NVFP4_ESIMD")) : 1;
+        const int        R    = p.K == 1152 ? 4 : 2;
+        if (mode && g_ggml_sycl_enable_esimd && (p.K == 1152 || p.K == 2304) && p.N % (8 * R) == 0 && src0->nb[1] == (size_t) (p.K / 64 * 36) &&
+            ((uintptr_t) src0->data % 4) == 0 && src0->nb[2] % 4 == 0 && dst->nb[0] == sizeof(float) && ((uintptr_t) dst->data % 4) == 0 &&
+            ids->nb[0] % 4 == 0 && ids->nb[1] % 4 == 0 && p.N * p.w_r < ((int64_t) 1 << 31)) {
+            const sycl::nd_range<2> nr(sycl::range<2>(n_slots, (size_t) (p.N / R)), sycl::range<2>(1, 8));
+            auto launch = [&](const nv_params & q) {
+                if (q.K == 1152) {
+                    return ctx.stream()->parallel_for(nr, nv_esimd_kernel<18, 4>{ q, 5 });
+                }
+                return ctx.stream()->parallel_for(nr, nv_esimd_kernel<36, 2>{ q, 9 });
+            };
+            if (mode != 2) {
+                launch(p);
+                return true;
+            }
+            // both kernels: the ESIMD one into a copy
+            const size_t       nb = ggml_nbytes(dst);
+            std::vector<float> a(nb / 4), b(nb / 4);
+            ggml_sycl_pool_alloc<char> tmp(ctx.pool(), nb);
+            nv_params                  q = p;
+            q.dst                        = tmp.get();
+            launch(q).wait();
+            ctx.stream()->memcpy(a.data(), tmp.get(), nb).wait();
+            const int64_t n_wg2 = (p.N + NV_W * NV_R - 1) / (NV_W * NV_R);
+            ctx.stream()->parallel_for(sycl::nd_range<2>(sycl::range<2>(n_slots, n_wg2 * NV_W * NV_SG), sycl::range<2>(1, NV_W * NV_SG)),
+                                       [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(NV_SG)]] {
+                                           if (p.K == 2304) {
+                                               nv_kernel<2304>(p, it);
+                                           } else {
+                                               nv_kernel<1152>(p, it);
+                                           }
+                                       }).wait();
+            ctx.stream()->memcpy(b.data(), dst->data, nb).wait();
+            double        worst = 0, sd2 = 0, sr2 = 0;
+            static long   n = 0, bad = 0;
+            for (size_t k = 0; k < a.size(); ++k) {
+                worst = std::max(worst, std::fabs((double) a[k] - b[k]) / std::max(1.0, std::fabs((double) b[k])));
+                sd2 += ((double) a[k] - b[k]) * ((double) a[k] - b[k]);
+                sr2 += (double) b[k] * b[k];
+            }
+            const double rel = std::sqrt(sd2 / std::max(sr2, 1e-30));
+            n++;
+            bad += !(rel <= 1e-5);
+            if (!(rel <= 1e-5) || n % 100 == 0) {
+                fprintf(stderr, "nvfp4 esimd check: K %lld: worst %.3g, rms %.2e of the reference (%ld checked, %ld differ)\n", (long long) p.K, worst,
+                        rel, n, bad);
+            }
+            return true;
+        }
+    }
     const int64_t n_wg    = (p.N + NV_W * NV_R - 1) / (NV_W * NV_R);
     ctx.stream()->parallel_for(
         sycl::nd_range<2>(sycl::range<2>(n_slots, n_wg * NV_W * NV_SG), sycl::range<2>(1, NV_W * NV_SG)),
