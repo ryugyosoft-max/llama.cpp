@@ -130,6 +130,19 @@ template <bool Q8> struct inkx_kernel {
         const int32_t far_bin = (int32_t) p.n_bins - 1;
         // [a770] hoisted: a 64-bit remainder in the key loop was a call to an emulation routine every tile
         const sycl::half * mrow0 = p.mask + (is % p.mask_ne3) * p.mask_nb3;
+        // the mask, bin and table rows of the 8 queries, once (64-bit address arithmetic per row and tile was a
+        // good part of the loop)
+        const sycl::half * mrow[8];
+        const int32_t *    irow[8];
+        const float *      trow[8];
+#pragma unroll
+        for (int q = 0; q < 8; ++q) {
+            const int64_t iq = active ? q0 + (q < nq ? q : nq - 1) : 0;
+            const int64_t qq = active ? qq0 + (q < nq ? q : nq - 1) : is * p.n_q;
+            mrow[q] = mrow0 + iq * p.mask_nb1;
+            irow[q] = p.idx + qq * p.idx_nb1;
+            trow[q] = p.table + (qq * p.H + hh) * p.n_bins;
+        }
 
         int64_t kt_lo = (int64_t) p.range[2 * wqg] * 16;
         int64_t kt_hi = (int64_t) p.range[2 * wqg + 1] * 16;
@@ -174,24 +187,24 @@ template <bool Q8> struct inkx_kernel {
             if (!active) {
                 continue;
             }
-            // mask of the 8 query rows x 16 keys
+            // mask of the 8 query rows x 16 keys: one branch for the tile, not one per row
             simd<float, 8 * 16> mk;
+            if (p.dbg & 4) {
+                mk = 0.0f;
+            } else if (kt + 16 <= p.n_kv) {
 #pragma unroll
-            for (int q = 0; q < 8; ++q) {
-                const int64_t      iq = active ? q0 + (q < nq ? q : nq - 1) : 0;
-                const sycl::half * mr = mrow0 + iq * p.mask_nb1 + kt;
-                simd<sycl::half, 16> mh;
-                if (p.dbg & 4) {
-                    mh = 0.0f;
-                } else if (kt + 16 <= p.n_kv) {
-                    mh = block_load<sycl::half, 16>(mr);
-                } else {
-                    simd<uint32_t, 16> off(0, 2);
-                    simd_mask<16>      in = simd<int, 16>(0, 1) < (int) (p.n_kv - kt);
-                    mh = gather<sycl::half, 16>(mr, off, in);
-                    mh.merge(simd<sycl::half, 16>(-INFINITY), !in);
+                for (int q = 0; q < 8; ++q) {
+                    mk.template select<16, 1>(q * 16) = block_load<sycl::half, 16>(mrow[q] + kt);
                 }
-                mk.template select<16, 1>(q * 16) = mh;
+            } else {
+                simd<uint32_t, 16> off(0, 2);
+                simd_mask<16>      in = simd<int, 16>(0, 1) < (int) (p.n_kv - kt);
+#pragma unroll
+                for (int q = 0; q < 8; ++q) {
+                    simd<sycl::half, 16> mh = gather<sycl::half, 16>(mrow[q] + kt, off, in);
+                    mh.merge(simd<sycl::half, 16>(-INFINITY), !in);
+                    mk.template select<16, 1>(q * 16) = mh;
+                }
             }
             if (!(mk > -INFINITY).any()) {
                 continue;
@@ -216,28 +229,39 @@ template <bool Q8> struct inkx_kernel {
             for (int q = 0; q < 8; ++q) {
                 sc.template select<8, 1>(q * 16)     = st0.template select<8, 8>(q);
                 sc.template select<8, 1>(q * 16 + 8) = st1.template select<8, 8>(q);
-                const int64_t   qq   = active ? qq0 + (q < nq ? q : nq - 1) : is * p.n_q;
-                const int32_t * ir   = p.idx + qq * p.idx_nb1 + kt;
-                simd<int32_t, 16> bins = 0;
-                simd_mask<16>   inr = simd<int, 16>(0, 1) < (int) kl;
-                simd<float, 16> bias = 0.0f;
-                if (!(p.dbg & 2)) {
-                    if (p.idx_al && kl == 16) {
-                        bins = block_load<int32_t, 16>(ir, overaligned_tag<64>{});
-                    } else {
-                        bins.merge(gather<int32_t, 16>(ir, simd<uint32_t, 16>(0, 4), inr), inr);
+            }
+            simd<float, 8 * 16> bias = 0.0f;
+            if (!(p.dbg & 2)) {
+                simd<int32_t, 8 * 16> bins = 0;
+                if (p.idx_al && kl == 16) {
+#pragma unroll
+                    for (int q = 0; q < 8; ++q) {
+                        bins.template select<16, 1>(q * 16) = block_load<int32_t, 16>(irow[q] + kt, overaligned_tag<64>{});
                     }
-                    // all far: one value, no dependent gather
-                    if ((bins == far_bin).all()) {
-                        bias = (float) tex[q];
-                    } else {
-                        const float * tr = p.table + (qq * p.H + hh) * p.n_bins;
-                        bias = gather<float, 16>(tr, simd<uint32_t, 16>(bins) * 4u);
+                } else {
+                    simd_mask<16> inr = simd<int, 16>(0, 1) < (int) kl;
+#pragma unroll
+                    for (int q = 0; q < 8; ++q) {
+                        simd<int32_t, 16> b = 0;
+                        b.merge(gather<int32_t, 16>(irow[q] + kt, simd<uint32_t, 16>(0, 4), inr), inr);
+                        bins.template select<16, 1>(q * 16) = b;
                     }
                 }
-                simd<float, 16> row  = sc.template select<16, 1>(q * 16) + mk.template select<16, 1>(q * 16) + bias;
-                row.merge(simd<float, 16>(-INFINITY), simd<float, 16>(mk.template select<16, 1>(q * 16)) == -INFINITY);
-                sc.template select<16, 1>(q * 16) = row;
+                if ((bins == far_bin).all()) {
+                    // all far (the distant keys of the full-attention layers): no dependent gathers
+                    bias = tex.template replicate_vs_w_hs<8, 1, 16, 0>(0);
+                } else {
+#pragma unroll
+                    for (int q = 0; q < 8; ++q) {
+                        bias.template select<16, 1>(q * 16) =
+                            gather<float, 16>(trow[q], simd<uint32_t, 16>(bins.template select<16, 1>(q * 16)) * 4u);
+                    }
+                }
+            }
+            {
+                simd<float, 8 * 16> row = sc + mk + bias;
+                row.merge(simd<float, 8 * 16>(-INFINITY), mk == -INFINITY);
+                sc = row;
             }
             // online softmax per query row
             simd<float, 8> mt;
