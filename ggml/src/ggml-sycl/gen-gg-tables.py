@@ -40,5 +40,29 @@ for s in range(128):
             if (ks >> (4 * q + b)) & 1:
                 v |= 0x8000 << (16 * b)
         rows.append('0x%016xull' % v)
+out += table(rows) + ['};', '']
+m = re.search(r'GGML_TABLE_BEGIN\(uint64_t, iq2s_grid, 1024\)(.*?)GGML_TABLE_END', src, re.S)
+g2 = [int(x, 16) for x in re.findall(r'0x[0-9a-fA-F]+', m.group(1))]
+assert len(g2) == 1024
+out += ['// iq2s_grid entry e as 8 halves, 2 qwords (byte b of the entry at bits 16b)',
+        'alignas(64) static const uint64_t gg_iq2s_grid_h[2048] = {']
+rows = []
+for g in g2:
+    for q in range(2):
+        v = 0
+        for b in range(4):
+            v |= hbits((g >> (8 * (4 * q + b))) & 255) << (16 * b)
+        rows.append('0x%016xull' % v)
+out += table(rows) + ['};', '']
+out += ['// a sign byte (bit b negates value b) as 8 half sign masks, 2 qwords',
+        'alignas(64) static const uint64_t gg_signs8_h[512] = {']
+rows = []
+for sb in range(256):
+    for q in range(2):
+        v = 0
+        for b in range(4):
+            if (sb >> (4 * q + b)) & 1:
+                v |= 0x8000 << (16 * b)
+        rows.append('0x%016xull' % v)
 out += table(rows) + ['};']
 open('gg-tables.hpp', 'w').write('\n'.join(out) + '\n')

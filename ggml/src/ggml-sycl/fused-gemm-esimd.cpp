@@ -307,13 +307,27 @@ template <typename F> struct gg_out_scale<F, std::void_t<decltype(F::out_scale)>
     static constexpr float v = F::out_scale;
 };
 
+template <typename F, typename = void> struct gg_split_init {
+    static constexpr bool v = false;
+};
+template <typename F> struct gg_split_init<F, std::void_t<decltype(F::split_init)>> {
+    static constexpr bool v = F::split_init;
+};
+template <typename F> ESIMD_INLINE void gg_init_slm(const int lid, const int nl) {
+    if constexpr (gg_split_init<F>::v) {
+        F::init_slm_part(lid, nl);
+    } else {
+        F::init_slm();
+    }
+}
+
 template <typename block_q_t, int MR = GROUPED_GEMM_MR> struct grouped_gemm_esimd_a {
     static constexpr bool supported = false;
 };
 
 // [a770] formats whose decode emits the permuted k order of iq2_codes_signed (B must be packed to match)
 template <typename block_q_t>
-constexpr bool gg_kperm = std::is_same_v<block_q_t, block_iq2_s> || std::is_same_v<block_q_t, block_iq2_xs> ||
+constexpr bool gg_kperm = std::is_same_v<block_q_t, block_iq2_xs> ||
                           std::is_same_v<block_q_t, block_iq2_xxs>;
 
 // [qs 32][d], one block a k step
@@ -1018,37 +1032,41 @@ template <int N> ESIMD_INLINE grouped_gemm_esimd::simd<uint32_t, N> iq2_sign_byt
 // (32 values): entry l = qs[4j + l] | (qh[j] bits 2l..2l+1) << 8 gives 8 values, value 8l + b negated by bit
 // 8l + b of the sign dword at 32 + 4j; times d * (0.5 + nibble) * 0.25, the low nibble of scales[j] for l = 0, 1
 // and the high one for l = 2, 3. The grid's bytes are 8, 25 or 43, kept in SLM as 2-bit codes (2 KB, not 8).
+// [a770] Decoded in halves like IQ3_XXS: the grid entry (10-bit index) as 8 halves and the sign byte as 8 half sign
+// masks from SLM tables (gg-tables.hpp), XORed, times the exact 1 + 2 s and d (one rounding: the bits of the f32
+// d * (0.5 + s) * 0.25 * code), output times 1/8. Natural k order (no kperm). The tables are 20 KB, each thread of
+// the work-group copies its share.
 template <int MR> struct grouped_gemm_esimd_a<block_iq2_s, MR> {
-    static constexpr bool supported = true;
-    static constexpr int  qk        = QK_K;
-    static constexpr bool whole     = false;
-    static constexpr int  slm_bytes = 1024 * sizeof(uint16_t);
-    static ESIMD_INLINE void init_slm() {
+    static constexpr bool  supported  = true;
+    static constexpr int   qk         = QK_K;
+    static constexpr bool  whole      = false;
+    static constexpr float out_scale  = 0.125f;
+    static constexpr bool  split_init = true;
+    static constexpr int   GRID       = 0;      // 1024 x 16 bytes
+    static constexpr int   SIGN       = 16384;  // 256 x 16 bytes
+    static constexpr int   slm_bytes  = 16384 + 4096;
+    static ESIMD_INLINE void init_slm() { init_slm_part(0, 1); }
+    static ESIMD_INLINE void init_slm_part(const int lid, const int nl) {
         using namespace grouped_gemm_esimd;
-#pragma unroll 1
-        for (int i = 0; i < 1024; i += 64) {
-            simd<uint32_t, 128> gw  = block_load<uint32_t, 128>((const uint32_t *) iq2s_grid + 2 * i);
-            simd<uint16_t, 512> b16 = gw.template bit_cast_view<uint8_t>();
-            simd<uint16_t, 512> c   = 0;
-            c.merge(simd<uint16_t, 512>(1), b16 > 8);
-            c.merge(simd<uint16_t, 512>(2), b16 > 25);
-            simd<uint16_t, 64> acc = 0;
-#pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                acc |= simd<uint16_t, 64>(c.template select<64, 8>(k)) << (2 * k);
-            }
-            slm_block_store<uint32_t, 32>(i * 2, acc.template bit_cast_view<uint32_t>());
+        const uint32_t * g  = (const uint32_t *) gg_iq2s_grid_h;
+        const uint32_t * sg = (const uint32_t *) gg_signs8_h;
+        for (int i = lid * 64; i < 4096; i += nl * 64) {
+            slm_block_store<uint32_t, 64>(GRID + i * 4, block_load<uint32_t, 64>(g + i));
+        }
+        for (int i = lid * 64; i < 1024; i += nl * 64) {
+            slm_block_store<uint32_t, 64>(SIGN + i * 4, block_load<uint32_t, 64>(sg + i));
         }
     }
     struct raw {
-        grouped_gemm_esimd::simd<uint32_t, MR> q;      // the 4 grid low bytes
-        grouped_gemm_esimd::simd<uint32_t, MR> qh;     // the sub-block's qh byte
-        grouped_gemm_esimd::simd<uint32_t, MR> signs;  // its 32 sign bits
-        grouped_gemm_esimd::simd<float, MR>    d0, d1;
+        grouped_gemm_esimd::simd<uint32_t, MR>   q;      // the 4 grid low bytes
+        grouped_gemm_esimd::simd<uint32_t, MR>   qh;     // the sub-block's qh byte
+        grouped_gemm_esimd::simd<uint32_t, MR>   signs;  // its 4 sign bytes
+        grouped_gemm_esimd::simd<sycl::half, MR> m0, m1; // 1 + 2 s of the two halves
+        grouped_gemm_esimd::simd<sycl::half, MR> d;
     };
     struct sb_t {
-        grouped_gemm_esimd::simd<float, MR>    d;
-        grouped_gemm_esimd::simd<uint32_t, MR> sc0, sc1;  // the 8 scale bytes
+        grouped_gemm_esimd::simd<sycl::half, MR> d;
+        grouped_gemm_esimd::simd<uint32_t, MR>   sc0, sc1;  // the 8 scale bytes
     };
     static constexpr grouped_gemm_esimd::field QS = { 0, QK_K / 4, 2 }, QH = { QK_K / 4, QK_K / 32, 2 + QK_K / 4 },
                                                SC = { QK_K / 4 + QK_K / 32, QK_K / 32, 2 + QK_K / 4 + QK_K / 32 },
@@ -1057,7 +1075,7 @@ template <int MR> struct grouped_gemm_esimd_a<block_iq2_s, MR> {
     template <typename Sl> static ESIMD_INLINE void load_sb(sb_t & sb, const Sl & s, const int ib) {
         using namespace grouped_gemm_esimd;
         simd<uint16_t, MR> dh = s.u16(D, ib, 0);
-        sb.d   = simd<sycl::half, MR>(dh.template bit_cast_view<sycl::half>());
+        sb.d   = dh.template bit_cast_view<sycl::half>();
         sb.sc0 = s.template rows<1>(SC, ib, 0);
         sb.sc1 = s.template rows<1>(SC, ib, 4);
     }
@@ -1068,21 +1086,51 @@ template <int MR> struct grouped_gemm_esimd_a<block_iq2_s, MR> {
         r.signs = s.template rows<1>(QS, ib, QK_K / 8 + 4 * j);
         r.qh    = (s.template rows<1>(QH, ib, 4 * (j / 4)) >> (8 * (j % 4))) & 0xffu;
         simd<uint32_t, MR> sc = ((j < 4 ? sb.sc0 : sb.sc1) >> (8 * (j % 4))) & 0xffu;
-        r.d0 = sb.d * (0.5f + simd<float, MR>(sc & 0xfu)) * 0.25f;
-        r.d1 = sb.d * (0.5f + simd<float, MR>(sc >> 4)) * 0.25f;
+        r.m0 = simd<sycl::half, MR>(simd<uint16_t, MR>(((sc & 0xfu) << 1) | 1u));
+        r.m1 = simd<sycl::half, MR>(simd<uint16_t, MR>(((sc >> 4) << 1) | 1u));
+        r.d  = sb.d;
     }
 
     template <int g> static ESIMD_INLINE grouped_gemm_esimd::a_halves decode(raw & r) {
         using namespace grouped_gemm_esimd;
         constexpr int RC = GROUPED_GEMM_RC;
-        simd<uint32_t, RC * 4> qb  = r.q.template select<RC, 1>(g * RC).template bit_cast_view<uint8_t>();  // [row][l]
+        // entry e of row: low byte e of q, bits 2e, 2e+1 of qh as bits 8, 9
+        simd<uint32_t, RC * 4> qb  = r.q.template select<RC, 1>(g * RC).template bit_cast_view<uint8_t>();  // [row][e]
         simd<uint32_t, RC>     qhr = r.qh.template select<RC, 1>(g * RC);
         simd<uint32_t, RC * 4> qh  = qhr.template replicate_vs_w_hs<RC, 1, 4, 0>(0);
-        simd<uint32_t, RC * 4> l(0, 1);
-        l &= 3;
-        simd<uint32_t, RC * 4> idx = qb | (((qh >> (2 * l)) & 3u) << 8);
-        return iq2_codes_signed(idx, r.signs.template select<RC, 1>(g * RC), r.d0.template select<RC, 1>(g * RC),
-                                r.d1.template select<RC, 1>(g * RC));
+        simd<uint32_t, RC * 4> e(0, 1);
+        e &= 3;
+        simd<uint32_t, RC * 4> idx = qb | (((qh >> (2 * e)) & 3u) << 8);
+        simd<uint32_t, RC * 4> sbt = r.signs.template select<RC, 1>(g * RC).template bit_cast_view<uint8_t>();  // [row][e]
+        // lanes [h][row][e % 2][qword]
+        simd<uint32_t, RC * 8> go, so;
+        auto gv = go.template bit_cast_view<uint32_t, 2 * RC, 4>();
+        auto sv = so.template bit_cast_view<uint32_t, 2 * RC, 4>();
+        auto im = idx.template bit_cast_view<uint32_t, RC, 4>();
+        auto sm = sbt.template bit_cast_view<uint32_t, RC, 4>();
+#pragma unroll
+        for (int ee = 0; ee < 4; ++ee) {
+            simd<uint32_t, RC> gi = (simd<uint32_t, RC>(im.template select<RC, 1, 1, 1>(0, ee)) << 4) + (uint32_t) GRID;
+            simd<uint32_t, RC> si = (simd<uint32_t, RC>(sm.template select<RC, 1, 1, 1>(0, ee)) << 4) + (uint32_t) SIGN;
+            gv.template select<RC, 1, 1, 1>((ee / 2) * RC, (ee % 2) * 2)     = gi;
+            gv.template select<RC, 1, 1, 1>((ee / 2) * RC, (ee % 2) * 2 + 1) = gi + 8u;
+            sv.template select<RC, 1, 1, 1>((ee / 2) * RC, (ee % 2) * 2)     = si;
+            sv.template select<RC, 1, 1, 1>((ee / 2) * RC, (ee % 2) * 2 + 1) = si + 8u;
+        }
+        simd<uint64_t, RC * 8> v  = slm_gather<uint64_t, RC * 8>(go);
+        simd<uint64_t, RC * 8> sg = slm_gather<uint64_t, RC * 8>(so);
+        v ^= sg;
+        a_halves a = v.template bit_cast_view<sycl::half>();
+        simd<sycl::half, RC> m0 = r.m0.template select<RC, 1>(g * RC);
+        simd<sycl::half, RC> m1 = r.m1.template select<RC, 1>(g * RC);
+        simd<sycl::half, RC> d  = r.d.template select<RC, 1>(g * RC);
+#pragma unroll
+        for (int i = 0; i < 2 * RC; ++i) {
+            auto ai = a.template select<16, 1>(i * 16);
+            ai      = ai * (i < RC ? m0[i % RC] : m1[i % RC]);
+            ai      = ai * d[i % RC];
+        }
+        return a;
     }
 };
 
@@ -1217,7 +1265,7 @@ template <typename block_q_t, int KS, typename T, bool AOS, typename A> struct g
         if constexpr (F::slm_bytes > 0) {
             // the format's lookup table; a work-group is one thread, so nothing else writes it
             slm_init<F::slm_bytes>();
-            F::init_slm();
+            gg_init_slm<F>((int) it.get_local_id(0), (int) it.get_local_range(0));
             if (it.get_local_range(0) > 1) {
                 barrier();  // [a770] a work-group of several threads shares the table (each wrote all of it)
             }
@@ -1530,7 +1578,7 @@ template <typename block_q_t, typename T, bool AOS, typename A, bool SITU = fals
 
         if constexpr (F::slm_bytes > 0) {
             slm_init<F::slm_bytes>();
-            F::init_slm();
+            gg_init_slm<F>((int) it.get_local_id(0), (int) it.get_local_range(0));
             if (it.get_local_range(0) > 1) {
                 barrier();
             }
