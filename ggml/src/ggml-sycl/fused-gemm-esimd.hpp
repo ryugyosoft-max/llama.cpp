@@ -29,7 +29,7 @@ template <typename block_q_t, typename T, int NW>
 bool ggml_sycl_grouped_gemm_esimd(const char * src0_dd, size_t expert_stride, const ggml_sycl_grouped_gemm_tile * tiles,
                                   const T * packed, float * dst, int M, int Npad, int K,
                                   const ggml_sycl_grouped_gemm_rows & dst_rows, bool reordered, int64_t n_tiles,
-                                  dpct::queue_ptr stream, bool tiled_b = false);
+                                  dpct::queue_ptr stream, int tiled_b = 0);  // [a770] 2: tiled, tiles paired
 
 // [a770] true when the kernel above runs for these shapes with B packed tiled: per tile, per 32-value k step, per
 // NW-column dpas operand 16 x NW contiguous dwords (archs without 2D block loads; GGML_SYCL_GG_TILED_B=0 off)
