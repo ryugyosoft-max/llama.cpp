@@ -94,11 +94,12 @@ static void nv_kernel(const nv_params p, const sycl::nd_item<2> & it) {
             const sycl::float2 a2 = nv_pair(lo2(l1)), a3 = nv_pair(hi2(l1));
             const sycl::float2 b0 = nv_pair(lo2(h0)), b1 = nv_pair(hi2(h0));
             const sycl::float2 b2 = nv_pair(lo2(h1)), b3 = nv_pair(hi2(h1));
-            float s = a0[0] * x0[0] + a0[1] * x0[1] + a1[0] * x0[2] + a1[1] * x0[3] +
-                      a2[0] * x1[0] + a2[1] * x1[1] + a3[0] * x1[2] + a3[1] * x1[3] +
-                      b0[0] * x2[0] + b0[1] * x2[1] + b1[0] * x2[2] + b1[1] * x2[3] +
-                      b2[0] * x3[0] + b2[1] * x3[1] + b3[0] * x3[2] + b3[1] * x3[3];
-            acc[r] += d * s;
+            // a tree, not a chain of 16: the EU issues in order and every dependent step waits ~12 ns
+            const float s0 = (a0[0] * x0[0] + a0[1] * x0[1]) + (a1[0] * x0[2] + a1[1] * x0[3]);
+            const float s1 = (a2[0] * x1[0] + a2[1] * x1[1]) + (a3[0] * x1[2] + a3[1] * x1[3]);
+            const float s2 = (b0[0] * x2[0] + b0[1] * x2[1]) + (b1[0] * x2[2] + b1[1] * x2[3]);
+            const float s3 = (b2[0] * x3[0] + b2[1] * x3[1]) + (b3[0] * x3[2] + b3[1] * x3[3]);
+            acc[r] += d * ((s0 + s1) + (s2 + s3));
         }
     }
     }
