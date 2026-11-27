@@ -1097,6 +1097,99 @@ static int ink_fuse_control_all(ggml_backend_sycl_context * ctxp, const ggml_cgr
     return ix[10];
 }
 
+bool ggml_sycl_ink_control_match(const ggml_cgraph * g, int i, int * idx, const ggml_tensor ** t) {
+    if (g->nodes[i]->op != GGML_OP_CONCAT || ink_fuse_control_all(nullptr, g, i) < 0 || ink_collect(g, i, 11, idx) != 11) {
+        return false;
+    }
+    const ggml_tensor * cc = g->nodes[idx[0]];
+    t[0] = cc->src[0];
+    t[1] = cc->src[1];
+    t[2] = g->nodes[idx[2]]->src[0];
+    t[3] = g->nodes[idx[3]]->src[0];
+    t[4] = g->nodes[idx[7]]->src[0];
+    t[5] = g->nodes[idx[1]];
+    t[6] = g->nodes[idx[10]];
+    return t[0]->ne[2] == 1 && ggml_is_contiguous(t[0]) && ggml_is_contiguous(t[1]);
+}
+
+void ggml_sycl_ink_control_multi(sycl::queue & q, const ggml_sycl_ink_control * c, int n, int E, int R) {
+    struct par {
+        const float * cp[4], * mp[4], * wd[4], * wf[4], * wg[4], * nw[4];
+        float *       gp[4], * op[4], * dst[4];
+        float         eps[4], neps[4];
+    } P{};
+    GGML_ASSERT(n >= 1 && n <= 4);
+    for (int k = 0; k < n; ++k) {
+        P.cp[k] = c[k].cur; P.mp[k] = c[k].msg; P.wd[k] = c[k].wd; P.wf[k] = c[k].wf; P.wg[k] = c[k].wg; P.nw[k] = c[k].nw;
+        P.gp[k] = c[k].g; P.op[k] = c[k].out; P.dst[k] = c[k].dst; P.eps[k] = c[k].eps; P.neps[k] = c[k].neps;
+    }
+    constexpr int WG = 256;
+    // k1: one work-group per (control, rank row)
+    q.parallel_for(sycl::nd_range<2>(sycl::range<2>(n, (size_t) R * WG), sycl::range<2>(1, WG)), [=](sycl::nd_item<2> it) {
+        const int     k   = (int) it.get_group(0);
+        const int     r   = (int) it.get_group(1);
+        const int     tid = (int) it.get_local_id(1);
+        const float * cv  = P.cp[k];
+        const float * mv  = P.mp[k];
+        const float * w   = P.wd[k] + (size_t) r * 2 * E;
+        float         sc = 0.0f, sm = 0.0f, dc = 0.0f, dm = 0.0f;
+        for (int d = tid; d < E; d += WG) {
+            const float a = cv[d], b = mv[d];
+            sc += a * a;
+            sm += b * b;
+            dc += a * w[d];
+            dm += b * w[E + d];
+        }
+        sc = sycl::reduce_over_group(it.get_group(), sc, sycl::plus<float>());
+        sm = sycl::reduce_over_group(it.get_group(), sm, sycl::plus<float>());
+        dc = sycl::reduce_over_group(it.get_group(), dc, sycl::plus<float>());
+        dm = sycl::reduce_over_group(it.get_group(), dm, sycl::plus<float>());
+        if (tid == 0) {
+            P.gp[k][r] = dc * sycl::rsqrt(sc / E + P.eps[k]) + dm * sycl::rsqrt(sm / E + P.eps[k]);
+        }
+    });
+    // k2: one sub-group of 16 per (control, dim), the rank split over the lanes
+    q.parallel_for(sycl::nd_range<2>(sycl::range<2>(n, (size_t) E * 16), sycl::range<2>(1, 64)),
+                   [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+                       const int     k    = (int) it.get_group(0);
+                       const int     d    = (int) it.get_global_id(1) / 16;
+                       const int     lane = (int) it.get_local_id(1) % 16;
+                       const float * gr   = P.gp[k];
+                       const float * f    = P.wf[k] + (size_t) d * R;
+                       const float * gn   = P.wg[k] + (size_t) d * R;
+                       float         fs = 0.0f, gs = 0.0f;
+                       for (int j = lane; j < R; j += 16) {
+                           const float gv = gr[j];
+                           fs += f[j] * gv;
+                           gs += gn[j] * gv;
+                       }
+                       const sycl::sub_group sg = it.get_sub_group();
+                       fs = sycl::reduce_over_group(sg, fs, sycl::plus<float>());
+                       gs = sycl::reduce_over_group(sg, gs, sycl::plus<float>());
+                       if (lane == 0) {
+                           const float cvd = P.cp[k][d];
+                           P.op[k][d]      = cvd - sycl::tanh(fs) * cvd + sycl::tanh(gs) * P.mp[k][d];
+                       }
+                   });
+    // k3: the norms
+    if (c[0].nw != nullptr) {
+        q.parallel_for(sycl::nd_range<2>(sycl::range<2>(n, WG), sycl::range<2>(1, WG)), [=](sycl::nd_item<2> it) {
+            const int     k   = (int) it.get_group(0);
+            const int     tid = (int) it.get_local_id(1);
+            const float * x   = P.op[k];
+            float         ss  = 0.0f;
+            for (int d = tid; d < E; d += WG) {
+                ss += x[d] * x[d];
+            }
+            ss            = sycl::reduce_over_group(it.get_group(), ss, sycl::plus<float>());
+            const float f = sycl::rsqrt(ss / E + P.neps[k]);
+            for (int d = tid; d < E; d += WG) {
+                P.dst[k][d] = x[d] * f * P.nw[k][d];
+            }
+        });
+    }
+}
+
 int ggml_sycl_ink_fuse(ggml_backend_sycl_context & ctx, ggml_cgraph * g, int i,
                        bool (*compute)(ggml_backend_sycl_context &, ggml_tensor *)) {
     const int           m    = ink_mask();
