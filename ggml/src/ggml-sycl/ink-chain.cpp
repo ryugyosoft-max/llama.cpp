@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <deque>
 #include <functional>
 #include <map>
 #include <set>
@@ -81,6 +82,7 @@ struct ch_plan {
     std::vector<int> nodes;  // the chain, in graph order
     std::vector<int> outs;   // nodes whose outputs the chain writes
     attn_prep_kernel attn;
+    mix_kernel       mix;
     int              nwg = 0;
     // for the check: what the chain reads from outside (tensor, reading node) and the other nodes of its span
     std::vector<std::pair<const ggml_tensor *, int>> ext;
@@ -91,7 +93,8 @@ struct ch_state {
     const ggml_cgraph *                       planned = nullptr;
     bool                                      active  = false;
     std::vector<int>                          role;  // per node: -1 none, -2 a chain node that is skipped, >= 0 the plan run there
-    std::vector<ch_plan>                      plans;
+    std::vector<int>                          owner; // per node: the plan it belongs to, or -1
+    std::deque<ch_plan>                       plans;  // stable addresses: the pointers are filled in at the end
     sycl::queue *                             upq = nullptr;  // not the stream: that one may be recording a graph
     std::map<std::pair<const void *, int>, float *> derived;
     long                                      n_checked = 0, n_bad = 0;
@@ -421,7 +424,10 @@ struct ch_planner {
     }
 
     // fills first / last / nodes / outs / ext / between of a plan and checks that the chain may run at its last node
-    bool finish(const std::vector<const ggml_tensor *> & chain_v, const std::vector<const ggml_tensor *> & outs_v, ch_plan & P) {
+    // run_at: the chain node where the kernel runs when that is not the last one (outputs whose nodes come later are
+    // written early, into buffers of their own)
+    bool finish(const std::vector<const ggml_tensor *> & chain_v, const std::vector<const ggml_tensor *> & outs_v, ch_plan & P,
+                const ggml_tensor * run_at = nullptr) {
         std::set<const ggml_tensor *> chain(chain_v.begin(), chain_v.end()), outs(outs_v.begin(), outs_v.end());
         if (chain.size() != chain_v.size()) {
             return nope("node twice");
@@ -435,9 +441,14 @@ struct ch_planner {
         }
         std::sort(P.nodes.begin(), P.nodes.end());
         P.first = P.nodes.front();
-        P.last  = P.nodes.back();
+        P.last  = run_at ? idx(run_at) : P.nodes.back();
         if (!users_ok(chain, outs)) {
             return nope("users outside");
+        }
+        for (int k : P.nodes) {
+            if (k > P.last && (!outs.count(g->nodes[k]) || !relocate(g->nodes[k]))) {
+                return nope("early output");
+            }
         }
         std::vector<ch_range> writes;
         for (const ggml_tensor * t : outs) {
@@ -450,7 +461,10 @@ struct ch_planner {
         for (size_t a = 0; a < writes.size(); ++a) {
             for (size_t b = a + 1; b < writes.size(); ++b) {
                 if (overlap(writes[a], writes[b])) {
-                    return nope("outputs overlap");
+                    if (!relocate(g->nodes[P.outs[b]])) {
+                        return nope("outputs overlap");
+                    }
+                    writes[b] = rng(g->nodes[P.outs[b]]);
                 }
             }
         }
@@ -481,6 +495,9 @@ struct ch_planner {
                 continue;
             }
             if (S.role[k] != -1) {
+                if (S.role[k] == -2 && S.plans[S.owner[k]].last < P.first) {
+                    continue;  // an output of an earlier chain, written when that one ran
+                }
                 return nope("span crosses a chain");
             }
             P.between.push_back(k);
@@ -536,7 +553,6 @@ struct ch_planner {
         if (!clip(root(F->src[0]), 128, 128, chain, qc) || qc.out->ne[2] != 1 || qc.out->ne[3] != 1) {
             return nope("q");
         }
-        fill.clear();
         A.Q.w     = (const float *) qc.w->data;
         A.Q.rot   = qc.rot != nullptr;
         A.Q.gain  = qc.gain;
@@ -588,14 +604,13 @@ struct ch_planner {
         if (!finish(chain, outs, P)) {
             return false;
         }
-        A.Q.q     = (const float *) qc.a->data;
-        A.Q.dst   = (float *) qc.out->data;
-        A.R.r     = (const float *) rc.a->data;
-        A.R.sinks = (const float *) sinks->data;
-        A.R.dst   = (float *) sb->data;
-        for (auto & f : fill) {
-            f();
-        }
+        fill.push_back([&A, qc, rc, sinks, sb]() {
+            A.Q.q     = (const float *) qc.a->data;
+            A.Q.dst   = (float *) qc.out->data;
+            A.R.r     = (const float *) rc.a->data;
+            A.R.sinks = (const float *) sinks->data;
+            A.R.dst   = (float *) sb->data;
+        });
         {  // GGML_SYCL_CHAIN_ABL=mask: timing ablation only (1 no K/V, 2 no Q, 4 no table, 8 no K, 16 no V)
             static const int abl = getenv("GGML_SYCL_CHAIN_ABL") ? atoi(getenv("GGML_SYCL_CHAIN_ABL")) : 0;
             if (abl & (1 | 8)) {
@@ -612,6 +627,207 @@ struct ch_planner {
             }
         }
         P.nwg = std::max(1, A.K.n + A.V.n + A.Q.n + A.R.n);
+        return true;
+    }
+
+    // the only compute node that reads t (through views), or null
+    const ggml_tensor * single_user(const ggml_tensor * t) const {
+        const ggml_tensor * u = nullptr;
+        for (int k = 0; k < g->n_nodes; ++k) {
+            const ggml_tensor * n = g->nodes[k];
+            if (is_view_or_noop(n)) {
+                continue;
+            }
+            for (int s = 0; s < GGML_MAX_SRC && n->src[s]; ++s) {
+                if (root(n->src[s]) == t) {
+                    if (u && u != n) {
+                        return nullptr;
+                    }
+                    u = n;
+                }
+            }
+        }
+        return u;
+    }
+    bool used_outside(const ggml_tensor * t, const std::vector<const ggml_tensor *> & chain) const {
+        if (t->flags & GGML_TENSOR_FLAG_OUTPUT) {
+            return true;
+        }
+        for (int k = 0; k < g->n_nodes; ++k) {
+            const ggml_tensor * n = g->nodes[k];
+            if (is_view_or_noop(n) || std::find(chain.begin(), chain.end(), n) != chain.end()) {
+                continue;
+            }
+            for (int s = 0; s < GGML_MAX_SRC && n->src[s]; ++s) {
+                if (root(n->src[s]) == t) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // the depth mix whose SOFT_MAX is sm:
+    //   [CONCAT CPY SSM_CONV ADD SCALE [ADD(resid)]] RMS_NORM CONCAT(stack, .) MUL_MAT(., query) SOFT_MAX CONT MUL_MAT [CONT] RMS_NORM MUL(w)
+    bool mix(const ggml_tensor * sm, ch_plan & P) {
+        std::vector<const ggml_tensor *> chain, outs;
+        mix_par &                        M = P.mix.M;
+        if (sm->src[1] || f_param(sm, 1) != 0.0f || !sm->src[0]) {
+            return nope("mix softmax");
+        }
+        const ggml_tensor * sc = root(sm->src[0]);
+        if (!node_is(sc, GGML_OP_MUL_MAT) || !cont_f32(sm) || !cont_f32(sc)) {
+            return nope("mix scores");
+        }
+        const ggml_tensor * states = sc->src[0];
+        const ggml_tensor * query  = sc->src[1];
+        if (!node_is(states, GGML_OP_CONCAT) || ggml_get_op_params_i32(states, 0) != 1 || !cont_f32(states) || states->ne[2] != 1 ||
+            states->ne[3] != 1 || states->ne[1] < 2 || states->ne[1] > 5 || states->ne[0] % 64 != 0 || states->ne[0] > 64 * 48 ||
+            !leaf(query) || !cont_f32(query) || query->ne[0] != states->ne[0] || ggml_nelements(query) != states->ne[0] ||
+            ggml_nelements(sc) != states->ne[1] || ggml_nelements(sm) != states->ne[1]) {
+            return nope("mix states");
+        }
+        const int64_t       C     = states->ne[0], n = states->ne[1];
+        const ggml_tensor * stack = states->src[0];
+        const ggml_tensor * nc    = root(states->src[1]);
+        if (!cont_f32(stack) || stack->ne[0] != C || ggml_nelements(stack) != C * (n - 1) || !node_is(nc, GGML_OP_RMS_NORM) ||
+            !cont_f32(nc) || nc->ne[0] != C || ggml_nelements(nc) != C || !cont_f32(states->src[1]) || !cont_f32(nc->src[0]) ||
+            root(stack) == nc) {
+            return nope("mix stack");
+        }
+        // the weighted sum
+        const ggml_tensor * mo = nullptr;
+        for (int k = idx(sm) + 1; k < g->n_nodes && k < idx(sm) + 8; ++k) {
+            if (g->nodes[k]->op == GGML_OP_MUL_MAT && root(g->nodes[k]->src[0]) == sm) {
+                mo = g->nodes[k];
+                break;
+            }
+        }
+        if (!mo || !cont_f32(mo) || ggml_nelements(mo) != C) {
+            return nope("mix sum");
+        }
+        const ggml_tensor * ct = mo->src[1];
+        if (!node_is(ct, GGML_OP_CONT) || root(ct->src[0]) != states || ct->ne[0] != n || ct->ne[1] != C || ggml_nelements(ct) != n * C ||
+            ct->src[0]->nb[0] != (size_t) (4 * C) || ct->src[0]->nb[1] != 4) {
+            return nope("mix cont");
+        }
+        // the tail: [CONT] RMS_NORM MUL(w); else the mix itself is the result, or up to three CONT copies of it
+        std::vector<const ggml_tensor *> dsts;
+        const ggml_tensor *              n2 = nullptr, * nw = nullptr;
+        {
+            std::vector<const ggml_tensor *> tc;
+            const ggml_tensor *              t = single_user(mo);
+            if (t && t->op == GGML_OP_CONT && cont_f32(t) && ggml_nelements(t) == C && ggml_nelements(t->src[0]) == C && cont_f32(t->src[0])) {
+                tc.push_back(t);
+                t = single_user(t);
+            }
+            const ggml_tensor * fm = t && t->op == GGML_OP_RMS_NORM && cont_f32(t) && t->ne[0] == C && ggml_nelements(t) == C ? single_user(t) : nullptr;
+            if (fm && fm->op == GGML_OP_MUL && cont_f32(fm) && ggml_nelements(fm) == C) {
+                const ggml_tensor * w = root(fm->src[0]) == t ? fm->src[1] : fm->src[0];
+                if (leaf(w) && cont_f32(w) && ggml_nelements(w) == C) {
+                    n2 = t;
+                    nw = w;
+                    tc.push_back(n2);
+                    tc.push_back(fm);
+                    dsts.push_back(fm);
+                    chain.insert(chain.end(), tc.begin(), tc.end());
+                }
+            }
+        }
+        if (!n2) {
+            // all users are CONT copies (at most three)?
+            bool all_cont = true;
+            for (int k = 0; k < g->n_nodes; ++k) {
+                const ggml_tensor * u = g->nodes[k];
+                for (int s2 = 0; s2 < GGML_MAX_SRC && u->src[s2] && !is_view_or_noop(u); ++s2) {
+                    if (root(u->src[s2]) == mo) {
+                        if (u->op == GGML_OP_CONT && cont_f32(u) && ggml_nelements(u) == C && ggml_nelements(u->src[0]) == C &&
+                            cont_f32(u->src[0]) && dsts.size() < 3) {
+                            dsts.push_back(u);
+                        } else {
+                            all_cont = false;
+                        }
+                    }
+                }
+            }
+            if (!all_cont || dsts.empty()) {
+                dsts.assign(1, mo);
+            } else {
+                chain.insert(chain.end(), dsts.begin(), dsts.end());
+            }
+        }
+        for (const ggml_tensor * c : { sm, sc, states, nc, mo, ct }) {
+            chain.push_back(c);
+        }
+        outs.insert(outs.end(), dsts.begin(), dsts.end());
+        // the front: x = [resid +] conv, or anything
+        const ggml_tensor * x     = root(nc->src[0]);
+        const ggml_tensor * resid = nullptr;
+        conv_t              cv;
+        bool                has_conv = false;
+        {
+            std::vector<const ggml_tensor *> cc;
+            if (node_is(x, GGML_OP_ADD) && cont_f32(x) && ggml_nelements(x) == C) {
+                for (int s = 0; s < 2 && !has_conv; ++s) {
+                    cc.clear();
+                    const ggml_tensor * o = x->src[1 - s];
+                    if (root(x->src[s])->op == GGML_OP_SCALE && cont_f32(o) && ggml_nelements(o) == C && conv(root(x->src[s]), cc, cv) &&
+                        cv.C == C && !used_outside(root(x->src[s]), { x })) {
+                        has_conv = true;
+                        resid    = o;
+                        cc.push_back(x);
+                    }
+                }
+            }
+            if (!has_conv) {
+                cc.clear();
+                if (node_is(x, GGML_OP_SCALE) && conv(x, cc, cv) && cv.C == C) {
+                    has_conv = true;
+                }
+            }
+            if (has_conv) {
+                chain.insert(chain.end(), cc.begin(), cc.end());
+                outs.push_back(cv.cpy);
+            }
+        }
+        const bool x_out = has_conv && used_outside(x, chain);
+        if (x_out) {
+            outs.push_back(x);
+        }
+        const bool nc_out = used_outside(nc, chain);
+        if (nc_out) {
+            outs.push_back(nc);
+        }
+        M.C          = (int32_t) C;
+        M.nb         = (int32_t) (n - 1);
+        M.nt         = (int32_t) (C / 64);
+        M.sm_scale   = f_param(sm, 0);
+        M.eps1       = f_param(nc, 0);
+        M.eps2       = n2 ? f_param(n2, 0) : 0.0f;
+        M.tail       = n2 != nullptr;
+        M.conv_scale = has_conv ? cv.scale : 1.0f;
+        M.taps       = has_conv ? derive(cv.w, 0) : nullptr;
+        P.kind       = 2;
+        P.nwg        = 1;
+        if (!finish(chain, outs, P, dsts.size() > 1 ? dsts[0] : nullptr)) {
+            return false;
+        }
+        const ggml_tensor * xin = nc->src[0];
+        fill.push_back([&M, has_conv, cv, resid, x, x_out, xin, stack, query, nc, nc_out, nw, dsts]() {
+            M.cur    = has_conv ? (const float *) cv.cur->data : nullptr;
+            M.past   = has_conv ? (const float *) cv.past->data : nullptr;
+            M.state  = has_conv ? (float *) cv.cpy->data : nullptr;
+            M.resid  = resid ? (const float *) resid->data : nullptr;
+            M.x_in   = (const float *) xin->data;
+            M.x_out  = x_out ? (float *) x->data : nullptr;
+            M.stack  = (const float *) stack->data;
+            M.query  = (const float *) query->data;
+            M.nc_out = nc_out ? (float *) nc->data : nullptr;
+            M.nw     = nw ? (const float *) nw->data : nullptr;
+            M.dst    = (float *) dsts[0]->data;
+            M.dst2   = dsts.size() > 1 ? (float *) dsts[1]->data : nullptr;
+            M.dst3   = dsts.size() > 2 ? (float *) dsts[2]->data : nullptr;
+        });
         return true;
     }
 };
@@ -661,8 +877,35 @@ void run(dpct::queue_ptr q, const ch_plan & P) {
         }
         return;
     }
+    if (P.kind == 2 && prof) {
+        static uint64_t * dev = nullptr;
+        static double     acc[8];
+        static long       n = 0;
+        if (!dev) {
+            dev = sycl::malloc_device<uint64_t>(64, *g_ch.upq);
+        }
+        mix_kernel_t<true> kp{ P.mix.M, dev };
+        q->wait();
+        q->parallel_for(sycl::nd_range<1>((size_t) P.mix.M.nt, (size_t) P.mix.M.nt), kp).wait();
+        uint64_t h[8];
+        q->memcpy(h, dev, sizeof(h)).wait();
+        for (int k = 0; k < 5; ++k) {
+            acc[k] += (double) (int64_t) (h[k + 1] - h[k]);
+        }
+        if (++n % 800 == 0) {
+            fprintf(stderr, "ink-chain prof mix (us, %ld kernels):", n);
+            for (int k = 0; k < 5; ++k) {
+                fprintf(stderr, " %d-%d %.2f", k, k + 1, acc[k] / 800 / 2260.0);
+                acc[k] = 0;
+            }
+            fprintf(stderr, "\n");
+        }
+        return;
+    }
     if (P.kind == 1) {
         q->parallel_for(sycl::nd_range<1>((size_t) P.nwg * CH_W, CH_W), P.attn);
+    } else if (P.kind == 2) {
+        q->parallel_for(sycl::nd_range<1>((size_t) P.mix.M.nt, (size_t) P.mix.M.nt), P.mix);
     }
 }
 
@@ -729,11 +972,15 @@ void check(ggml_backend_sycl_context & ctx, const ggml_cgraph * g, const ch_plan
         }
         compute(ctx, g->nodes[k]);
         q->wait();
+        for (ch_region & r : rs) {  // right away: a later node of the chain may reuse the buffer
+            if (r.t == g->nodes[k]) {
+                q->memcpy(r.b.data(), r.base, r.nb).wait();
+            }
+        }
     }
     S.n_checked++;
     bool bad = false;
     for (ch_region & r : rs) {
-        q->memcpy(r.b.data(), r.base, r.nb).wait();
         const ggml_tensor * out = r.t;
         double              worst = 0;
         size_t              wi = 0, cnt = 0;
@@ -793,6 +1040,27 @@ void check(ggml_backend_sycl_context & ctx, const ggml_cgraph * g, const ch_plan
         } else {
             cnt = memcmp(r.a.data(), r.b.data(), r.nb) != 0;
         }
+        if (cnt && out->type == GGML_TYPE_F32 && ch_debug() >= 2) {
+            const float * fa = (const float *) r.a.data();
+            const float * fb = (const float *) r.b.data();
+            const float * f0 = (const float *) r.before.data();
+            int           shown = 0;
+            for (size_t e = 0; e < r.nb / 4 && shown < 10; ++e) {
+                if (!(std::fabs((double) fa[e] - fb[e]) / std::max(1.0, (double) std::fabs(fb[e])) <= 2e-4)) {
+                    fprintf(stderr, "ink-chain check:   [%zu] chain %g ref %g before %g\n", e, fa[e], fb[e], f0[e]);
+                    shown++;
+                }
+            }
+            fprintf(stderr, "ink-chain check:   span %d..%d, %zu nodes, %zu between, outs", P.first, P.last, P.nodes.size(), P.between.size());
+            for (int o : P.outs) {
+                fprintf(stderr, " %d:%s@%p+%zu", o, ggml_op_desc(g->nodes[o]), g->nodes[o]->data, ggml_nbytes(g->nodes[o]));
+            }
+            fprintf(stderr, "\n");
+            for (const auto & e : P.ext) {
+                fprintf(stderr, "ink-chain check:   ext of %d %s: %s %s @%p+%zu\n", e.second, ggml_op_desc(g->nodes[e.second]),
+                        ggml_op_desc(root(e.first)), root(e.first)->name, e.first->data, ggml_nbytes(e.first));
+            }
+        }
         if (cnt) {
             fprintf(stderr, "ink-chain check: kind %d %s %s %s [%lld,%lld]: %zu differ, worst at %zu: chain %g ref %g\n", P.kind,
                     ggml_op_desc(out), ggml_type_name(out->type), out->name, (long long) out->ne[0], (long long) out->ne[1], cnt, wi,
@@ -824,6 +1092,7 @@ void ggml_sycl_chain_prepare(ggml_backend_sycl_context & ctx, const ggml_cgraph 
         S.upq = new sycl::queue(q->get_context(), q->get_device(), sycl::property::queue::in_order{});
     }
     S.role.assign(g->n_nodes, -1);
+    S.owner.assign(g->n_nodes, -1);
     S.n_scratch = 0;
     S.n_reloc   = 0;
     ch_planner P{ g, S, {}, {}, {} };
@@ -835,26 +1104,36 @@ void ggml_sycl_chain_prepare(ggml_backend_sycl_context & ctx, const ggml_cgraph 
     }
     std::map<int, int> n_kind;
     for (int i = 0; i < g->n_nodes; ++i) {
-        const ggml_tensor * n = g->nodes[i];
-        if ((ch_mask() & 1) && n->op == GGML_OP_FLASH_ATTN_EXT && P.idx(n) >= 0) {
-            ch_plan pl;
-            if (P.attn_prep(n, pl)) {
-                for (int k : pl.nodes) {
-                    S.role[k] = -2;
-                }
-                S.role[pl.last] = (int) S.plans.size();
-                S.plans.push_back(std::move(pl));
-                n_kind[1]++;
-            }
+        const ggml_tensor * n    = g->nodes[i];
+        const int           kind = P.idx(n) < 0 ? 0 : n->op == GGML_OP_FLASH_ATTN_EXT ? 1 : n->op == GGML_OP_SOFT_MAX ? 2 : 0;
+        if (!kind || !(ch_mask() & (1 << (kind - 1)))) {
+            continue;
         }
+        const size_t f0 = P.fill.size();
+        S.plans.emplace_back();
+        ch_plan & pl = S.plans.back();
+        if (kind == 1 ? P.attn_prep(n, pl) : P.mix(n, pl)) {
+            for (int k : pl.nodes) {
+                S.role[k]  = -2;
+                S.owner[k] = (int) S.plans.size() - 1;
+            }
+            S.role[pl.last] = (int) S.plans.size() - 1;
+            n_kind[kind]++;
+        } else {
+            S.plans.pop_back();
+            P.fill.resize(f0);
+        }
+    }
+    for (auto & f : P.fill) {  // the pointers, now that no output moves any more (relocate)
+        f();
     }
     S.active  = !S.plans.empty();
     S.planned = g;
     if (ch_debug()) {
         static int printed = 0;
         if (printed++ < 4) {
-            fprintf(stderr, "ink-chain: %zu chains (attention prep %d) in %d nodes, %d outputs moved\n", S.plans.size(), n_kind[1],
-                    g->n_nodes, S.n_reloc);
+            fprintf(stderr, "ink-chain: %zu chains (attention prep %d, mix %d) in %d nodes, %d outputs moved\n", S.plans.size(),
+                    n_kind[1], n_kind[2], g->n_nodes, S.n_reloc);
             for (auto & w : P.why) {
                 fprintf(stderr, "ink-chain:   no match: %-28s %d\n", w.first.c_str(), w.second);
             }
