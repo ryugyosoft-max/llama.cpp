@@ -5882,7 +5882,7 @@ static void ggml_sycl_mul_mat_id(ggml_backend_sycl_context & ctx,
         opt_for_reorder_id(&ctx, src0);  // [a770] before any kernel reads it (a recorded graph has it done already)
     }
     if (ggml_sycl_nvfp4_mmvq_id(ctx, dst) || ggml_sycl_iq3xxs_mmvq_id_q8(ctx, dst) || ggml_sycl_iq3xxs_mmvq_id_slm(ctx, dst) ||
-        ggml_sycl_iq3xxs_mmvq_id(ctx, dst)) {  // [a770] a few tokens
+        ggml_sycl_iq3xxs_mmvq_id(ctx, dst) || ggml_sycl_iq4nl_mmvq_id(ctx, dst)) {  // [a770] a few tokens
         return;
     }
 

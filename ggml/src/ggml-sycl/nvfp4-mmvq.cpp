@@ -1804,3 +1804,117 @@ bool ggml_sycl_iq3xxs_mmvq_id_q8(ggml_backend_sycl_context & ctx, ggml_tensor * 
     }
     return true;
 }
+
+// [a770] IQ4_NL expert mat-vec of one token: a block is d (half) and 16 bytes, byte j holding value j in its low
+// nibble and value 16 + j in its high one (kvalues_iq4nl). A sub-group of 16 lanes computes R rows of one expert;
+// its work unit is a quarter block (bytes 4q..4q+3: 8 values), lane l taking the units l, l + 16, ... so 4 lanes
+// share a block and K = 1152 is 9 whole passes. x is read as f32, so there is no quantization kernel before it.
+// The 16 code values come from an SLM table with a copy per lane (entry c of lane l at 16 c + l): the 16 lanes
+// always read 16 different banks (sub-group shuffles instead: 121 us a call). The generic MoE mat-vec (one row a
+// sub-group, after a q8_1 quantization) took 127 us a call in decode, this one 82 (R = 4: 105, R = 16: 107).
+namespace {
+template <int R>
+static void iq4nl_kernel(const iq3_params p, const sycl::nd_item<2> & it, float * tab) {
+    // the 16 code values once per lane: entry c of lane l at 16 c + l, so the 16 lanes read 16 different banks
+    for (int i = it.get_local_id(1); i < 256; i += IQ_W * 16) {
+        tab[i] = (float) kvalues_iq4nl[i >> 4];
+    }
+    sycl::group_barrier(it.get_group());
+    const sycl::sub_group sg   = it.get_sub_group();
+    const int             lane = it.get_local_id(1) % 16;
+    const int             sgi  = it.get_local_id(1) / 16;
+    const int             slot = it.get_group(0);
+    const int             t    = slot / p.n_slots;
+    const int             e    = slot % p.n_slots;
+    const int             row0 = (it.get_group(1) * IQ_W + sgi) * R;
+    if (row0 >= p.N) {
+        return;
+    }
+    const int32_t ex = *(const int32_t *) (p.ids + t * p.ids_t + e * p.ids_e);
+    float *       y  = (float *) (p.dst + t * p.d_t + e * p.d_e);
+    if (ex < 0) {
+        if (lane < R && row0 + lane < p.N) {
+            y[row0 + lane] = 0.0f;
+        }
+        return;
+    }
+    const float *   tl    = tab + lane;
+    const float *   x     = (const float *) (p.x + t * p.x_t + e * p.x_e);
+    const uint8_t * base  = (const uint8_t *) p.w + (int64_t) ex * p.w_e + (int64_t) row0 * p.w_r;
+    const int       nu    = (int) (p.K / 8);  // quarter blocks
+    const int       npass = (nu + 15) / 16;
+    float           acc[R] = {};
+    for (int ps = 0; ps < npass; ++ps) {
+        const int  u0 = lane + 16 * ps;
+        const bool on = u0 < nu;
+        const int  u  = on ? u0 : 0;
+        const int  b  = u >> 2;
+        const int  q  = u & 3;
+        const sycl::float4 xl = *(const sycl::float4 *) (x + b * 32 + 4 * q);
+        const sycl::float4 xh = *(const sycl::float4 *) (x + b * 32 + 16 + 4 * q);
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint16_t * blk = (const uint16_t *) (base + (int64_t) r * p.w_r + b * 18);
+            const float      d   = on ? (float) sycl::bit_cast<sycl::half>(blk[0]) : 0.0f;
+            const uint32_t   qq  = (uint32_t) blk[1 + 2 * q] | ((uint32_t) blk[2 + 2 * q] << 16);
+            float s = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float lo = tl[((qq >> (8 * j)) & 15u) * 16];
+                const float hi = tl[((qq >> (8 * j + 4)) & 15u) * 16];
+                s = sycl::fma(lo, xl[j], s);
+                s = sycl::fma(hi, xh[j], s);
+            }
+            acc[r] = sycl::fma(d, s, acc[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const float v = sycl::reduce_over_group(sg, acc[r], sycl::plus<float>());
+        if (lane == r && row0 + r < p.N) {
+            y[row0 + r] = v;
+        }
+    }
+}
+}  // namespace
+
+bool ggml_sycl_iq4nl_mmvq_id(ggml_backend_sycl_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+    const ggml_tensor * ids  = dst->src[2];
+    static const int R = getenv("GGML_SYCL_IQ4NL_R") ? atoi(getenv("GGML_SYCL_IQ4NL_R")) : 8;
+    if (R <= 0 || src0->type != GGML_TYPE_IQ4_NL || (src0->extra && ((const ggml_tensor_extra_gpu *) src0->extra)->optimized_feature.reorder) ||
+        src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32 || ids->type != GGML_TYPE_I32 || ids->ne[1] != 1 ||
+        src0->ne[0] % 32 != 0 || src0->ne[1] % R != 0 || src0->nb[1] % 2 != 0 || src1->nb[0] != sizeof(float) ||
+        src1->ne[0] != src0->ne[0] || (src1->ne[1] != 1 && src1->ne[1] != ids->ne[0]) || src1->ne[2] != 1 ||
+        dst->ne[0] != src0->ne[1] || (src1->nb[1] % 16) != 0 || ((uintptr_t) src1->data % 16) != 0) {
+        return false;
+    }
+    iq3_params p{};
+    p.w = (const char *) src0->data; p.x = (const char *) src1->data; p.ids = (const char *) ids->data;
+    p.dst = (char *) dst->data;
+    p.K = src0->ne[0]; p.N = src0->ne[1]; p.w_e = src0->nb[2]; p.w_r = src0->nb[1];
+    p.x_e = src1->ne[1] == 1 ? 0 : src1->nb[1]; p.x_t = src1->nb[2];
+    p.d_e = dst->nb[1]; p.d_t = dst->nb[2]; p.ids_e = ids->nb[0]; p.ids_t = ids->nb[1];
+    p.n_slots = (int) ids->ne[0];
+    const int64_t n_slots = ids->ne[0];
+    auto go = [&](auto r_tag) {
+        constexpr int RV  = decltype(r_tag)::value;
+        const int64_t nwg = (p.N + IQ_W * RV - 1) / (IQ_W * RV);
+        ctx.stream()->submit([&](sycl::handler & cgh) {
+            sycl::local_accessor<float, 1> tab(sycl::range<1>(256), cgh);
+            cgh.parallel_for(sycl::nd_range<2>(sycl::range<2>(n_slots, nwg * IQ_W * 16), sycl::range<2>(1, IQ_W * 16)),
+                             [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(16)]] {
+                                 iq4nl_kernel<RV>(p, it, tab.get_multi_ptr<sycl::access::decorated::no>().get());
+                             });
+        });
+    };
+    if (R == 4) {
+        go(std::integral_constant<int, 4>{});
+    } else if (R == 16) {
+        go(std::integral_constant<int, 16>{});
+    } else {
+        go(std::integral_constant<int, 8>{});
+    }
+    return true;
+}

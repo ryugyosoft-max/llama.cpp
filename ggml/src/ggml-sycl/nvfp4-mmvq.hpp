@@ -22,3 +22,6 @@ bool ggml_sycl_f32_k16_rows(sycl::queue & q, const ggml_tensor * src0, const ggm
 bool ggml_sycl_iq3xxs_mmvq_id(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 bool ggml_sycl_iq3xxs_mmvq_id_slm(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 bool ggml_sycl_iq3xxs_mmvq_id_q8(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
+
+// [a770] IQ4_NL expert mat-vec of one token (plain blocks, f32 x); false when the shapes do not fit
+bool ggml_sycl_iq4nl_mmvq_id(ggml_backend_sycl_context & ctx, ggml_tensor * dst);

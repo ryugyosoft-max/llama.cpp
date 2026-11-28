@@ -15296,6 +15296,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (ggml_type type_a : {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S, GGML_TYPE_NVFP4, GGML_TYPE_IQ4_NL}) {
         const int64_t k = type_a == GGML_TYPE_NVFP4 || type_a == GGML_TYPE_IQ4_NL ? 1152 : 2304;
         test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2304, 1024, k));
+        test_cases.emplace_back(new test_mul_mat_id(type_a, GGML_TYPE_F32, 128, 8, false, 2304, 1, k));  // decode
     }
 
     // gpt-oss-20b
